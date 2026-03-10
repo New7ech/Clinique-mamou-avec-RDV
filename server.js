@@ -1,0 +1,1662 @@
+// Backend principal du site:
+// - sert les fichiers statiques
+// - expose l'API de rendez-vous
+// - stocke les donnees dans SQLite
+// - envoie les notifications (email / WhatsApp / webhooks)
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const { execFileSync } = require('child_process');
+const { DatabaseSync } = require('node:sqlite');
+const fs = require('fs');
+const path = require('path');
+const { URL } = require('url');
+
+// Sur Windows, certaines variables utilisateur ne sont pas rechargees
+// automatiquement dans les terminaux deja ouverts. On lit donc aussi HKCU\Environment.
+function readWindowsUserEnvironmentVariable(name) {
+  if (process.platform !== 'win32') {
+    return '';
+  }
+
+  try {
+    const output = execFileSync(
+      'reg.exe',
+      ['query', 'HKCU\\Environment', '/v', name],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore']
+      }
+    );
+
+    const lines = String(output || '').split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.indexOf(name) !== 0) {
+        continue;
+      }
+
+      const parts = trimmed.split(/\s{2,}/).filter(Boolean);
+      if (parts.length >= 3) {
+        return sanitize(parts.slice(2).join(' '));
+      }
+    }
+  } catch (error) {
+    return '';
+  }
+
+  return '';
+}
+
+function getConfigValue(name, fallback = '') {
+  const processValue = sanitize(process.env[name]);
+  if (processValue) {
+    return processValue;
+  }
+
+  const userValue = readWindowsUserEnvironmentVariable(name);
+  if (userValue) {
+    return userValue;
+  }
+
+  return sanitize(fallback);
+}
+
+// Configuration centrale du serveur et des integrations externes.
+const HOST = process.env.HOST || '127.0.0.1';
+const PORT = Number(process.env.PORT || 3000);
+const ROOT_DIR = __dirname;
+const DATA_DIR = path.join(ROOT_DIR, 'data');
+const LEGACY_APPOINTMENTS_FILE = path.join(DATA_DIR, 'appointments.json');
+const APPOINTMENTS_DB_FILE = getConfigValue('APPOINTMENTS_DB_PATH', path.join(DATA_DIR, 'appointments.db'));
+const NOTIFICATIONS_LOG = getConfigValue('NOTIFICATIONS_LOG_PATH', path.join(DATA_DIR, 'notifications.log'));
+const FORM_SUBMISSIONS_LOG = getConfigValue('FORM_SUBMISSIONS_LOG_PATH', path.join(DATA_DIR, 'form-submissions.log'));
+const LAST_APPOINTMENT_ID = { value: null };
+const ADMIN_PASSWORD = getConfigValue('ADMIN_PASSWORD', 'change-me');
+const ADMIN_SESSION_COOKIE = 'clinique_mamou_admin_session';
+const ADMIN_SESSION_TTL_MS = 1000 * 60 * 60 * 8;
+const ADMIN_SESSIONS = new Map();
+const CLINIC_NAME = getConfigValue('CLINIC_NAME', 'Clinique Medicale Mamou SARL');
+const CLINIC_PHONE = getConfigValue('CLINIC_PHONE', '+226 57 57 19 86');
+const CLINIC_NOTIFICATION_EMAIL = getConfigValue('CLINIC_NOTIFICATION_EMAIL', 'contact@cliniquemamou.bf');
+const CLINIC_REPLY_EMAIL = getConfigValue('CLINIC_REPLY_EMAIL', CLINIC_NOTIFICATION_EMAIL);
+const CLINIC_WHATSAPP_NUMBER = getConfigValue('CLINIC_WHATSAPP_NUMBER', CLINIC_PHONE);
+const PUBLIC_BASE_URL = getConfigValue('PUBLIC_BASE_URL');
+const BREVO_API_URL = getConfigValue('BREVO_API_URL', 'https://api.brevo.com/v3/smtp/email');
+const BREVO_API_KEY = getConfigValue('BREVO_API_KEY');
+const BREVO_SENDER_EMAIL = getConfigValue('BREVO_SENDER_EMAIL', CLINIC_NOTIFICATION_EMAIL);
+const BREVO_SENDER_NAME = getConfigValue('BREVO_SENDER_NAME', CLINIC_NAME);
+const BREVO_SANDBOX = ['1', 'true', 'yes', 'on'].includes(getConfigValue('BREVO_SANDBOX').toLowerCase());
+let APPOINTMENTS_DB = null;
+let APPOINTMENTS_DB_STATEMENTS = null;
+
+const MIME_TYPES = {
+  '.css': 'text/css; charset=utf-8',
+  '.eot': 'application/vnd.ms-fontobject',
+  '.gif': 'image/gif',
+  '.html': 'text/html; charset=utf-8',
+  '.ico': 'image/x-icon',
+  '.jpeg': 'image/jpeg',
+  '.jpg': 'image/jpeg',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.ttf': 'font/ttf',
+  '.webp': 'image/webp',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2'
+};
+
+// Initialise les dossiers, la base SQLite et les requetes preparees.
+function ensureDataStore() {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+
+  const appointmentsDbDir = path.dirname(APPOINTMENTS_DB_FILE);
+  if (!fs.existsSync(appointmentsDbDir)) {
+    fs.mkdirSync(appointmentsDbDir, { recursive: true });
+  }
+
+  const notificationsDir = path.dirname(NOTIFICATIONS_LOG);
+  if (!fs.existsSync(notificationsDir)) {
+    fs.mkdirSync(notificationsDir, { recursive: true });
+  }
+
+  if (!fs.existsSync(NOTIFICATIONS_LOG)) {
+    fs.writeFileSync(NOTIFICATIONS_LOG, '', 'utf8');
+  }
+
+  const formSubmissionsDir = path.dirname(FORM_SUBMISSIONS_LOG);
+  if (!fs.existsSync(formSubmissionsDir)) {
+    fs.mkdirSync(formSubmissionsDir, { recursive: true });
+  }
+
+  if (!fs.existsSync(FORM_SUBMISSIONS_LOG)) {
+    fs.writeFileSync(FORM_SUBMISSIONS_LOG, '', 'utf8');
+  }
+
+  if (!APPOINTMENTS_DB) {
+    APPOINTMENTS_DB = new DatabaseSync(APPOINTMENTS_DB_FILE);
+    APPOINTMENTS_DB.exec(
+      [
+        'CREATE TABLE IF NOT EXISTS appointments (',
+        '  id TEXT PRIMARY KEY,',
+        '  status TEXT NOT NULL,',
+        '  createdAt TEXT NOT NULL,',
+        '  updatedAt TEXT NOT NULL,',
+        '  adminNote TEXT NOT NULL DEFAULT \'\',',
+        '  service TEXT NOT NULL,',
+        '  doctor TEXT NOT NULL,',
+        '  date TEXT NOT NULL,',
+        '  time TEXT NOT NULL,',
+        '  patientName TEXT NOT NULL,',
+        '  patientPhone TEXT NOT NULL,',
+        '  patientEmail TEXT NOT NULL DEFAULT \'\',',
+        '  notes TEXT NOT NULL DEFAULT \'\',',
+        '  source TEXT NOT NULL DEFAULT \'web\'',
+        ');',
+        'CREATE INDEX IF NOT EXISTS idx_appointments_schedule ON appointments(doctor, date, time);',
+        'CREATE INDEX IF NOT EXISTS idx_appointments_status ON appointments(status);'
+      ].join('\n')
+    );
+
+    ensureAppointmentSchema();
+
+    APPOINTMENTS_DB_STATEMENTS = {
+      countAll: APPOINTMENTS_DB.prepare('SELECT COUNT(*) AS total FROM appointments'),
+      deleteAll: APPOINTMENTS_DB.prepare('DELETE FROM appointments'),
+      insert: APPOINTMENTS_DB.prepare(
+        [
+          'INSERT OR REPLACE INTO appointments (',
+          '  id, status, createdAt, updatedAt, adminNote, service, doctor, date, time, patientName, patientPhone, patientEmail, notes, source',
+          ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ].join('\n')
+      ),
+      selectAll: APPOINTMENTS_DB.prepare(
+        [
+          'SELECT id, status, createdAt, updatedAt, adminNote, service, doctor, date, time, patientName, patientPhone, patientEmail, notes, source',
+          'FROM appointments',
+          'ORDER BY date ASC, time ASC, createdAt DESC'
+        ].join('\n')
+      ),
+      selectLatestId: APPOINTMENTS_DB.prepare(
+        'SELECT id FROM appointments ORDER BY createdAt DESC LIMIT 1'
+      )
+    };
+
+    migrateLegacyAppointments();
+
+    const latestAppointment = APPOINTMENTS_DB_STATEMENTS.selectLatestId.get();
+    if (latestAppointment && latestAppointment.id) {
+      LAST_APPOINTMENT_ID.value = latestAppointment.id;
+    }
+  }
+}
+
+function closeDataStore() {
+  if (APPOINTMENTS_DB) {
+    APPOINTMENTS_DB.close();
+    APPOINTMENTS_DB = null;
+    APPOINTMENTS_DB_STATEMENTS = null;
+  }
+}
+
+// Migration defensive: ajoute les nouvelles colonnes sans casser les bases existantes.
+function ensureAppointmentSchema() {
+  if (!APPOINTMENTS_DB) {
+    return;
+  }
+
+  const columns = APPOINTMENTS_DB.prepare('PRAGMA table_info(appointments)').all();
+  const names = new Set(columns.map((column) => sanitize(column.name)));
+
+  if (!names.has('patientEmail')) {
+    APPOINTMENTS_DB.exec("ALTER TABLE appointments ADD COLUMN patientEmail TEXT NOT NULL DEFAULT ''");
+  }
+}
+
+// Normalise chaque enregistrement lu depuis le stockage pour garder
+// un format unique dans toute l'application.
+function normalizeStoredAppointment(appointment) {
+  return {
+    id: sanitize(appointment.id),
+    status: sanitize(appointment.status) || 'pending',
+    createdAt: sanitize(appointment.createdAt) || new Date().toISOString(),
+    updatedAt: sanitize(appointment.updatedAt) || sanitize(appointment.createdAt) || new Date().toISOString(),
+    adminNote: sanitize(appointment.adminNote),
+    service: sanitize(appointment.service),
+    doctor: sanitize(appointment.doctor),
+    date: sanitize(appointment.date),
+    time: sanitize(appointment.time),
+    patientName: sanitize(appointment.patientName),
+    patientPhone: sanitize(appointment.patientPhone),
+    patientEmail: sanitize(appointment.patientEmail),
+    notes: sanitize(appointment.notes),
+    source: sanitize(appointment.source) || 'web'
+  };
+}
+
+function getAppointmentStatementValues(appointment) {
+  const normalized = normalizeStoredAppointment(appointment);
+
+  return [
+    normalized.id,
+    normalized.status,
+    normalized.createdAt,
+    normalized.updatedAt,
+    normalized.adminNote,
+    normalized.service,
+    normalized.doctor,
+    normalized.date,
+    normalized.time,
+    normalized.patientName,
+    normalized.patientPhone,
+    normalized.patientEmail,
+    normalized.notes,
+    normalized.source
+  ];
+}
+
+function replaceAppointmentsInDatabase(appointments) {
+  const items = Array.isArray(appointments) ? appointments : [];
+
+  APPOINTMENTS_DB.exec('BEGIN');
+
+  try {
+    APPOINTMENTS_DB_STATEMENTS.deleteAll.run();
+
+    for (const appointment of items) {
+      APPOINTMENTS_DB_STATEMENTS.insert.run(...getAppointmentStatementValues(appointment));
+    }
+
+    APPOINTMENTS_DB.exec('COMMIT');
+  } catch (error) {
+    APPOINTMENTS_DB.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function migrateLegacyAppointments() {
+  if (!fs.existsSync(LEGACY_APPOINTMENTS_FILE)) {
+    return;
+  }
+
+  const existingCountRow = APPOINTMENTS_DB_STATEMENTS.countAll.get();
+  if (existingCountRow && Number(existingCountRow.total || 0) > 0) {
+    return;
+  }
+
+  try {
+    const raw = fs.readFileSync(LEGACY_APPOINTMENTS_FILE, 'utf8');
+    const legacyAppointments = JSON.parse(raw);
+
+    if (!Array.isArray(legacyAppointments) || !legacyAppointments.length) {
+      return;
+    }
+
+    replaceAppointmentsInDatabase(legacyAppointments);
+  } catch (error) {
+    // Ignore legacy migration failures and start with an empty database.
+  }
+}
+
+function mapAppointmentRow(row) {
+  return normalizeStoredAppointment(row || {});
+}
+
+function readAppointments() {
+  ensureDataStore();
+  return APPOINTMENTS_DB_STATEMENTS.selectAll.all().map(mapAppointmentRow);
+}
+
+function writeAppointments(appointments) {
+  ensureDataStore();
+  replaceAppointmentsInDatabase(Array.isArray(appointments) ? appointments : []);
+}
+
+function sanitize(value) {
+  return String(value || '').trim();
+}
+
+function toDate(dateValue, timeValue = '00:00') {
+  if (!dateValue) {
+    return null;
+  }
+
+  const date = new Date(`${dateValue}T${timeValue}`);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function isPastSlot(dateValue, timeValue) {
+  const selected = toDate(dateValue, timeValue);
+  if (!selected) {
+    return false;
+  }
+
+  return selected.getTime() < Date.now();
+}
+
+function isValidTime(value) {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(sanitize(value));
+}
+
+// Nettoie les donnees recues du formulaire public avant validation.
+function normalizeAppointmentPayload(payload) {
+  return {
+    service: sanitize(payload.service),
+    doctor: sanitize(payload.doctor),
+    date: sanitize(payload.date),
+    time: sanitize(payload.time),
+    patientName: sanitize(payload.patientName),
+    patientPhone: sanitize(payload.patientPhone),
+    patientEmail: sanitize(payload.patientEmail),
+    notes: sanitize(payload.notes),
+    source: sanitize(payload.source) || 'web'
+  };
+}
+
+function isValidEmail(value) {
+  const email = sanitize(value);
+
+  if (!email) {
+    return false;
+  }
+
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+// Validation metier minimale avant creation d'un rendez-vous.
+function validateAppointmentPayload(payload) {
+  const errors = [];
+  const service = payload.service.toLowerCase();
+  const doctor = payload.doctor.toLowerCase();
+
+  if (!payload.service || service.startsWith('choisir un service')) {
+    errors.push('Le service est obligatoire.');
+  }
+
+  if (!payload.doctor || doctor.startsWith('choisir un m')) {
+    errors.push('Le medecin est obligatoire.');
+  }
+
+  if (!payload.date || !toDate(payload.date)) {
+    errors.push('La date du rendez-vous est invalide.');
+  }
+
+  if (!payload.time) {
+    errors.push('L heure du rendez-vous est obligatoire.');
+  } else if (!isValidTime(payload.time)) {
+    errors.push('L heure du rendez-vous est invalide.');
+  }
+
+  if (!payload.patientName) {
+    errors.push('Le nom complet du patient est obligatoire.');
+  }
+
+  if (!payload.patientPhone) {
+    errors.push('Le numero de telephone du patient est obligatoire.');
+  }
+
+  if (payload.patientEmail && !isValidEmail(payload.patientEmail)) {
+    errors.push('L adresse email du patient est invalide.');
+  }
+
+  if (!errors.length && isPastSlot(payload.date, payload.time)) {
+    errors.push('Le creneau choisi est deja passe.');
+  }
+
+  return errors;
+}
+
+function generateEntityId(prefix) {
+  const timestamp = Date.now();
+  const suffix = Math.random().toString(36).slice(2, 8).toUpperCase();
+  return `${prefix}-${timestamp}-${suffix}`;
+}
+
+function generateAppointmentId() {
+  return generateEntityId('RDV');
+}
+
+function generateFormSubmissionId(kind) {
+  if (kind === 'contact') {
+    return generateEntityId('MSG');
+  }
+
+  if (kind === 'newsletter') {
+    return generateEntityId('NEWS');
+  }
+
+  return generateEntityId('COMM');
+}
+
+function normalizeContactPayload(payload) {
+  return {
+    name: sanitize(payload.name),
+    email: sanitize(payload.email),
+    subject: sanitize(payload.subject),
+    phone: sanitize(payload.phone),
+    message: sanitize(payload.message),
+    sourcePage: sanitize(payload.sourcePage) || '/'
+  };
+}
+
+function validateContactPayload(payload) {
+  const errors = [];
+
+  if (!payload.name) {
+    errors.push('Le nom est obligatoire.');
+  }
+
+  if (!payload.email) {
+    errors.push('L adresse email est obligatoire.');
+  } else if (!isValidEmail(payload.email)) {
+    errors.push('L adresse email est invalide.');
+  }
+
+  if (!payload.subject) {
+    errors.push('Le sujet est obligatoire.');
+  }
+
+  if (!payload.phone) {
+    errors.push('Le numero de telephone est obligatoire.');
+  }
+
+  if (!payload.message) {
+    errors.push('Le message est obligatoire.');
+  }
+
+  return errors;
+}
+
+function normalizeNewsletterPayload(payload) {
+  return {
+    email: sanitize(payload.email),
+    sourcePage: sanitize(payload.sourcePage) || '/'
+  };
+}
+
+function validateNewsletterPayload(payload) {
+  const errors = [];
+
+  if (!payload.email) {
+    errors.push('L adresse email est obligatoire.');
+  } else if (!isValidEmail(payload.email)) {
+    errors.push('L adresse email est invalide.');
+  }
+
+  return errors;
+}
+
+function normalizeCommentPayload(payload) {
+  return {
+    name: sanitize(payload.name),
+    email: sanitize(payload.email || payload.mail),
+    comment: sanitize(payload.comment),
+    sourcePage: sanitize(payload.sourcePage) || '/'
+  };
+}
+
+function validateCommentPayload(payload) {
+  const errors = [];
+
+  if (!payload.name) {
+    errors.push('Le nom est obligatoire.');
+  }
+
+  if (!payload.email) {
+    errors.push('L adresse email est obligatoire.');
+  } else if (!isValidEmail(payload.email)) {
+    errors.push('L adresse email est invalide.');
+  }
+
+  if (!payload.comment) {
+    errors.push('Le commentaire est obligatoire.');
+  }
+
+  return errors;
+}
+
+function appendFormSubmission(kind, payload) {
+  ensureDataStore();
+
+  const entry = {
+    id: generateFormSubmissionId(kind),
+    kind,
+    createdAt: new Date().toISOString(),
+    ...payload
+  };
+
+  fs.appendFileSync(FORM_SUBMISSIONS_LOG, `${JSON.stringify(entry)}\n`, 'utf8');
+  return entry;
+}
+
+function sortAppointments(appointments) {
+  return appointments.slice().sort((left, right) => {
+    const leftKey = `${left.date || ''}T${left.time || ''}`;
+    const rightKey = `${right.date || ''}T${right.time || ''}`;
+
+    if (leftKey === rightKey) {
+      return String(right.createdAt || '').localeCompare(String(left.createdAt || ''));
+    }
+
+    return leftKey.localeCompare(rightKey);
+  });
+}
+
+function isDuplicateSlot(appointments, nextAppointment, ignoredId = '') {
+  return appointments.some((appointment) => {
+    if (appointment.id === ignoredId) {
+      return false;
+    }
+
+    if (appointment.status === 'cancelled') {
+      return false;
+    }
+
+    return (
+      appointment.doctor === nextAppointment.doctor &&
+      appointment.date === nextAppointment.date &&
+      appointment.time === nextAppointment.time
+    );
+  });
+}
+
+function sendJson(response, statusCode, payload) {
+  const extraHeaders = arguments[3] || {};
+
+  response.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...extraHeaders
+  });
+  response.end(JSON.stringify(payload));
+}
+
+// Gestion simple des sessions admin via cookie HttpOnly en memoire.
+function parseCookies(request) {
+  const header = request.headers.cookie || '';
+  const cookies = {};
+
+  header.split(';').forEach((part) => {
+    const separatorIndex = part.indexOf('=');
+    if (separatorIndex === -1) {
+      return;
+    }
+
+    const key = part.slice(0, separatorIndex).trim();
+    const value = part.slice(separatorIndex + 1).trim();
+
+    if (!key) {
+      return;
+    }
+
+    cookies[key] = value;
+  });
+
+  return cookies;
+}
+
+function cleanupExpiredAdminSessions() {
+  const now = Date.now();
+
+  ADMIN_SESSIONS.forEach((session, token) => {
+    if (!session || session.expiresAt <= now) {
+      ADMIN_SESSIONS.delete(token);
+    }
+  });
+}
+
+function createAdminSession() {
+  cleanupExpiredAdminSessions();
+
+  const token = crypto.randomBytes(24).toString('hex');
+  ADMIN_SESSIONS.set(token, {
+    createdAt: Date.now(),
+    expiresAt: Date.now() + ADMIN_SESSION_TTL_MS
+  });
+
+  return token;
+}
+
+function getAdminSessionToken(request) {
+  const cookies = parseCookies(request);
+  return sanitize(cookies[ADMIN_SESSION_COOKIE]);
+}
+
+function hasValidAdminSession(request) {
+  cleanupExpiredAdminSessions();
+
+  const token = getAdminSessionToken(request);
+  if (!token) {
+    return false;
+  }
+
+  const session = ADMIN_SESSIONS.get(token);
+  if (!session) {
+    return false;
+  }
+
+  if (session.expiresAt <= Date.now()) {
+    ADMIN_SESSIONS.delete(token);
+    return false;
+  }
+
+  session.expiresAt = Date.now() + ADMIN_SESSION_TTL_MS;
+  ADMIN_SESSIONS.set(token, session);
+  return true;
+}
+
+function buildSessionCookie(token, maxAgeSeconds) {
+  const parts = [
+    `${ADMIN_SESSION_COOKIE}=${token}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSeconds}`
+  ];
+
+  return parts.join('; ');
+}
+
+function clearAdminSession(request) {
+  const token = getAdminSessionToken(request);
+  if (token) {
+    ADMIN_SESSIONS.delete(token);
+  }
+}
+
+function requireAdminAuth(request, response) {
+  if (hasValidAdminSession(request)) {
+    return true;
+  }
+
+  sendJson(response, 401, {
+    error: 'Authentification admin requise.',
+    code: 'ADMIN_AUTH_REQUIRED'
+  });
+  return false;
+}
+
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalSize = 0;
+
+    request.on('data', (chunk) => {
+      totalSize += chunk.length;
+
+      if (totalSize > 1024 * 1024) {
+        reject(new Error('Payload too large'));
+        request.destroy();
+        return;
+      }
+
+      chunks.push(chunk);
+    });
+
+    request.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+
+      if (!raw) {
+        resolve({});
+        return;
+      }
+
+      try {
+        resolve(JSON.parse(raw));
+      } catch (error) {
+        reject(new Error('Invalid JSON body'));
+      }
+    });
+
+    request.on('error', reject);
+  });
+}
+
+function escapeHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getStatusLabel(status) {
+  const labels = {
+    pending: 'En attente',
+    confirmed: 'Confirme',
+    completed: 'Termine',
+    cancelled: 'Annule'
+  };
+
+  return labels[sanitize(status)] || sanitize(status) || 'Inconnu';
+}
+
+function formatAppointmentDateTime(dateValue, timeValue) {
+  const date = toDate(dateValue, timeValue);
+
+  if (!date) {
+    return sanitize([sanitize(dateValue), sanitize(timeValue)].filter(Boolean).join(' '));
+  }
+
+  const formattedDate = date.toLocaleDateString('fr-FR', {
+    day: '2-digit',
+    month: 'long',
+    year: 'numeric'
+  });
+
+  return `${formattedDate} a ${sanitize(timeValue)}`;
+}
+
+function buildAppointmentLink(appointment) {
+  if (!PUBLIC_BASE_URL) {
+    return '';
+  }
+
+  return `${PUBLIC_BASE_URL.replace(/\/+$/, '')}/confirmation.html?appointment=${encodeURIComponent(appointment.id)}`;
+}
+
+function getNotificationHeadline(eventName) {
+  return eventName === 'appointment.created' ? 'Nouvelle demande de rendez-vous' : 'Mise a jour de rendez-vous';
+}
+
+// Construit le message email interne envoye a la clinique ou a Brevo.
+function buildEmailNotificationPayload(eventName, appointment) {
+  const headline = getNotificationHeadline(eventName);
+  const statusLabel = getStatusLabel(appointment.status);
+  const appointmentLink = buildAppointmentLink(appointment);
+  const subject =
+    eventName === 'appointment.created'
+      ? `[${CLINIC_NAME}] Nouveau rendez-vous - ${appointment.patientName}`
+      : `[${CLINIC_NAME}] Rendez-vous ${appointment.id} - ${statusLabel}`;
+
+  const lines = [
+    'Bonjour,',
+    '',
+    `${headline} recue via le site de ${CLINIC_NAME}.`,
+    '',
+    `Numero: ${appointment.id}`,
+    `Patient: ${appointment.patientName}`,
+    `Telephone: ${appointment.patientPhone}`,
+    `Email: ${appointment.patientEmail || 'Non renseigne.'}`,
+    `Service: ${appointment.service}`,
+    `Medecin: ${appointment.doctor}`,
+    `Date: ${formatAppointmentDateTime(appointment.date, appointment.time)}`,
+    `Statut: ${statusLabel}`,
+    `Message patient: ${appointment.notes || 'Aucun message.'}`,
+    `Note admin: ${appointment.adminNote || 'Aucune note interne.'}`
+  ];
+
+  if (appointmentLink) {
+    lines.push(`Lien de suivi: ${appointmentLink}`);
+  }
+
+  lines.push('');
+  lines.push(`Contact clinique: ${CLINIC_PHONE}`);
+
+  const htmlParts = [
+    `<p>Bonjour,</p>`,
+    `<p><strong>${escapeHtml(headline)}</strong> recue via le site de ${escapeHtml(CLINIC_NAME)}.</p>`,
+    '<ul>',
+    `<li><strong>Numero:</strong> ${escapeHtml(appointment.id)}</li>`,
+    `<li><strong>Patient:</strong> ${escapeHtml(appointment.patientName)}</li>`,
+    `<li><strong>Telephone:</strong> ${escapeHtml(appointment.patientPhone)}</li>`,
+    `<li><strong>Email:</strong> ${escapeHtml(appointment.patientEmail || 'Non renseigne.')}</li>`,
+    `<li><strong>Service:</strong> ${escapeHtml(appointment.service)}</li>`,
+    `<li><strong>Medecin:</strong> ${escapeHtml(appointment.doctor)}</li>`,
+    `<li><strong>Date:</strong> ${escapeHtml(formatAppointmentDateTime(appointment.date, appointment.time))}</li>`,
+    `<li><strong>Statut:</strong> ${escapeHtml(statusLabel)}</li>`,
+    '</ul>',
+    `<p><strong>Message patient:</strong><br>${escapeHtml(appointment.notes || 'Aucun message.')}</p>`,
+    `<p><strong>Note admin:</strong><br>${escapeHtml(appointment.adminNote || 'Aucune note interne.')}</p>`
+  ];
+
+  if (appointmentLink) {
+    htmlParts.push(
+      `<p><a href="${escapeHtml(appointmentLink)}">Ouvrir la fiche de confirmation</a></p>`
+    );
+  }
+
+  htmlParts.push(`<p>Contact clinique: ${escapeHtml(CLINIC_PHONE)}</p>`);
+
+  return {
+    channel: 'email',
+    event: eventName,
+    to: CLINIC_NOTIFICATION_EMAIL,
+    replyTo: CLINIC_REPLY_EMAIL,
+    subject,
+    text: lines.join('\n'),
+    html: htmlParts.join(''),
+    metadata: {
+      appointmentId: appointment.id,
+      patientPhone: appointment.patientPhone,
+      patientEmail: appointment.patientEmail,
+      status: appointment.status
+    }
+  };
+}
+
+// Construit le message WhatsApp destine au patient.
+function buildWhatsAppNotificationPayload(eventName, appointment) {
+  const headline =
+    eventName === 'appointment.created'
+      ? 'Votre demande de rendez-vous a bien ete enregistree.'
+      : 'Votre rendez-vous a ete mis a jour.';
+  const statusLabel = getStatusLabel(appointment.status);
+  const appointmentLink = buildAppointmentLink(appointment);
+  const lines = [
+    `Bonjour ${appointment.patientName},`,
+    headline,
+    '',
+    `Clinique: ${CLINIC_NAME}`,
+    `Numero: ${appointment.id}`,
+    `Service: ${appointment.service}`,
+    `Medecin: ${appointment.doctor}`,
+    `Date: ${formatAppointmentDateTime(appointment.date, appointment.time)}`,
+    `Statut: ${statusLabel}`
+  ];
+
+  if (appointment.adminNote) {
+    lines.push(`Note: ${appointment.adminNote}`);
+  }
+
+  if (appointmentLink) {
+    lines.push(`Suivi: ${appointmentLink}`);
+  }
+
+  lines.push(`Assistance: ${CLINIC_PHONE}`);
+
+  return {
+    channel: 'whatsapp',
+    event: eventName,
+    from: CLINIC_WHATSAPP_NUMBER,
+    to: appointment.patientPhone,
+    templateName: eventName === 'appointment.created' ? 'appointment_created_fr' : 'appointment_updated_fr',
+    templateLanguage: 'fr',
+    message: lines.join('\n'),
+    variables: {
+      clinicName: CLINIC_NAME,
+      appointmentId: appointment.id,
+      patientName: appointment.patientName,
+      service: appointment.service,
+      doctor: appointment.doctor,
+      dateTime: formatAppointmentDateTime(appointment.date, appointment.time),
+      status: statusLabel,
+      clinicPhone: CLINIC_PHONE,
+      appointmentLink,
+      adminNote: appointment.adminNote || ''
+    }
+  };
+}
+
+function buildBrevoIdempotencyKey(eventName, appointment) {
+  const raw = [
+    sanitize(eventName),
+    sanitize(appointment.id),
+    sanitize(appointment.updatedAt || appointment.createdAt),
+    sanitize(appointment.status)
+  ].join('|');
+
+  return 'rdv-' + crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32);
+}
+
+// Envoi direct via Brevo si une cle API est configuree.
+async function sendBrevoTransactionalEmail(emailPayload, eventName, appointment) {
+  if (!BREVO_API_KEY) {
+    throw new Error('BREVO_API_KEY non configure');
+  }
+
+  const tags = ['clinique-mamou', sanitize(eventName).replace(/[^a-z0-9]+/gi, '-').toLowerCase()].filter(Boolean);
+  const requestBody = {
+    sender: {
+      name: BREVO_SENDER_NAME,
+      email: BREVO_SENDER_EMAIL
+    },
+    to: [
+      {
+        email: emailPayload.to
+      }
+    ],
+    replyTo: {
+      email: emailPayload.replyTo || CLINIC_REPLY_EMAIL
+    },
+    subject: emailPayload.subject,
+    textContent: emailPayload.text,
+    htmlContent: emailPayload.html,
+    tags,
+    headers: {
+      idempotencyKey: buildBrevoIdempotencyKey(eventName, appointment)
+    }
+  };
+
+  if (BREVO_SANDBOX) {
+    requestBody.headers['X-Sib-Sandbox'] = 'drop';
+  }
+
+  const response = await fetch(BREVO_API_URL, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json; charset=utf-8',
+      'api-key': BREVO_API_KEY
+    },
+    body: JSON.stringify(requestBody)
+  });
+
+  let payload = {};
+  const text = await response.text();
+
+  try {
+    payload = text ? JSON.parse(text) : {};
+  } catch (error) {
+    payload = text ? { message: text } : {};
+  }
+
+  if (!response.ok) {
+    throw new Error(payload.message || `Brevo a renvoye ${response.status}`);
+  }
+
+  return {
+    messageId: sanitize(payload.messageId),
+    provider: 'brevo'
+  };
+}
+
+function appendNotificationLog(channel, eventName, appointment, extra = {}) {
+  ensureDataStore();
+
+  const entry = {
+    timestamp: new Date().toISOString(),
+    channel,
+    event: eventName,
+    appointmentId: appointment.id,
+    patientName: appointment.patientName,
+    patientPhone: appointment.patientPhone,
+    patientEmail: appointment.patientEmail,
+    doctor: appointment.doctor,
+    date: appointment.date,
+    time: appointment.time,
+    ...extra
+  };
+
+  fs.appendFileSync(NOTIFICATIONS_LOG, `${JSON.stringify(entry)}\n`, 'utf8');
+}
+
+function postWebhook(targetUrl, payload) {
+  return new Promise((resolve, reject) => {
+    let parsedUrl;
+
+    try {
+      parsedUrl = new URL(targetUrl);
+    } catch (error) {
+      reject(new Error(`URL webhook invalide: ${targetUrl}`));
+      return;
+    }
+
+    const body = JSON.stringify(payload);
+    const client = parsedUrl.protocol === 'http:' ? http : https;
+
+    const request = client.request(
+      {
+        method: 'POST',
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port || (parsedUrl.protocol === 'http:' ? 80 : 443),
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body)
+        }
+      },
+      (response) => {
+        response.resume();
+
+        if (response.statusCode && response.statusCode >= 200 && response.statusCode < 300) {
+          resolve();
+          return;
+        }
+
+        reject(new Error(`Webhook ${targetUrl} a renvoye ${response.statusCode || 500}`));
+      }
+    );
+
+    request.on('error', reject);
+    request.write(body);
+    request.end();
+  });
+}
+
+// Point unique de diffusion des notifications pour garder le comportement coherent
+// entre creation, modification et suppression.
+async function dispatchNotifications(eventName, appointment) {
+  const emailWebhookUrl = sanitize(process.env.EMAIL_WEBHOOK_URL);
+  const whatsappWebhookUrl = sanitize(process.env.WHATSAPP_WEBHOOK_URL);
+  const genericWebhookUrl = sanitize(process.env.NOTIFICATION_WEBHOOK_URL);
+  const emailPayload = buildEmailNotificationPayload(eventName, appointment);
+  const whatsappPayload = buildWhatsAppNotificationPayload(eventName, appointment);
+  const genericPayload = {
+    channel: 'notification',
+    event: eventName,
+    appointment,
+    templates: {
+      email: emailPayload,
+      whatsapp: whatsappPayload
+    }
+  };
+
+  const jobs = [];
+
+  appendNotificationLog('audit', eventName, appointment, {
+    status: appointment.status,
+    emailSubject: emailPayload.subject,
+    whatsappTemplate: whatsappPayload.templateName
+  });
+
+  if (BREVO_API_KEY) {
+    jobs.push(
+      sendBrevoTransactionalEmail(emailPayload, eventName, appointment)
+        .then((result) =>
+          appendNotificationLog('email', eventName, appointment, {
+            delivered: true,
+            provider: result.provider,
+            messageId: result.messageId,
+            to: emailPayload.to,
+            subject: emailPayload.subject,
+            sandbox: BREVO_SANDBOX
+          })
+        )
+        .catch((error) =>
+          appendNotificationLog('email', eventName, appointment, {
+            delivered: false,
+            provider: 'brevo',
+            to: emailPayload.to,
+            subject: emailPayload.subject,
+            sandbox: BREVO_SANDBOX,
+            error: error.message
+          })
+        )
+    );
+  } else if (emailWebhookUrl) {
+    jobs.push(
+      postWebhook(emailWebhookUrl, emailPayload)
+        .then(() =>
+          appendNotificationLog('email', eventName, appointment, {
+            delivered: true,
+            to: emailPayload.to,
+            subject: emailPayload.subject
+          })
+        )
+        .catch((error) =>
+          appendNotificationLog('email', eventName, appointment, {
+            delivered: false,
+            to: emailPayload.to,
+            subject: emailPayload.subject,
+            error: error.message
+          })
+        )
+    );
+  } else {
+    appendNotificationLog('email', eventName, appointment, {
+      delivered: false,
+      info: 'BREVO_API_KEY et EMAIL_WEBHOOK_URL non configures',
+      to: emailPayload.to,
+      subject: emailPayload.subject,
+      preview: emailPayload.text
+    });
+  }
+
+  if (whatsappWebhookUrl) {
+    jobs.push(
+      postWebhook(whatsappWebhookUrl, whatsappPayload)
+        .then(() => appendNotificationLog('whatsapp', eventName, appointment, { delivered: true }))
+        .catch((error) =>
+          appendNotificationLog('whatsapp', eventName, appointment, {
+            delivered: false,
+            to: whatsappPayload.to,
+            templateName: whatsappPayload.templateName,
+            error: error.message
+          })
+        )
+    );
+  } else {
+    appendNotificationLog('whatsapp', eventName, appointment, {
+      delivered: false,
+      info: 'WHATSAPP_WEBHOOK_URL non configure',
+      to: whatsappPayload.to,
+      templateName: whatsappPayload.templateName,
+      preview: whatsappPayload.message
+    });
+  }
+
+  if (genericWebhookUrl) {
+    jobs.push(
+      postWebhook(genericWebhookUrl, genericPayload)
+        .then(() => appendNotificationLog('notification', eventName, appointment, { delivered: true }))
+        .catch((error) =>
+          appendNotificationLog('notification', eventName, appointment, { delivered: false, error: error.message })
+        )
+    );
+  } else {
+    appendNotificationLog('notification', eventName, appointment, {
+      delivered: false,
+      info: 'NOTIFICATION_WEBHOOK_URL non configure',
+      emailSubject: emailPayload.subject,
+      whatsappTemplate: whatsappPayload.templateName
+    });
+  }
+
+  await Promise.allSettled(jobs);
+}
+
+async function handleContactSubmission(request, response) {
+  let body;
+
+  try {
+    body = await readBody(request);
+  } catch (error) {
+    sendJson(response, 400, {
+      error: error.message === 'Payload too large' ? 'Charge utile trop volumineuse.' : 'Corps JSON invalide.'
+    });
+    return;
+  }
+
+  const payload = normalizeContactPayload(body);
+  const errors = validateContactPayload(payload);
+
+  if (errors.length) {
+    sendJson(response, 422, { error: errors[0], details: errors });
+    return;
+  }
+
+  const submission = appendFormSubmission('contact', payload);
+  sendJson(response, 201, {
+    received: true,
+    submission
+  });
+}
+
+async function handleNewsletterSubscription(request, response) {
+  let body;
+
+  try {
+    body = await readBody(request);
+  } catch (error) {
+    sendJson(response, 400, {
+      error: error.message === 'Payload too large' ? 'Charge utile trop volumineuse.' : 'Corps JSON invalide.'
+    });
+    return;
+  }
+
+  const payload = normalizeNewsletterPayload(body);
+  const errors = validateNewsletterPayload(payload);
+
+  if (errors.length) {
+    sendJson(response, 422, { error: errors[0], details: errors });
+    return;
+  }
+
+  const submission = appendFormSubmission('newsletter', payload);
+  sendJson(response, 201, {
+    subscribed: true,
+    submission
+  });
+}
+
+async function handleCommentSubmission(request, response) {
+  let body;
+
+  try {
+    body = await readBody(request);
+  } catch (error) {
+    sendJson(response, 400, {
+      error: error.message === 'Payload too large' ? 'Charge utile trop volumineuse.' : 'Corps JSON invalide.'
+    });
+    return;
+  }
+
+  const payload = normalizeCommentPayload(body);
+  const errors = validateCommentPayload(payload);
+
+  if (errors.length) {
+    sendJson(response, 422, { error: errors[0], details: errors });
+    return;
+  }
+
+  const submission = appendFormSubmission('comment', payload);
+  sendJson(response, 201, {
+    received: true,
+    submission
+  });
+}
+
+function getAppointmentById(appointments, appointmentId) {
+  return appointments.find((appointment) => appointment.id === appointmentId) || null;
+}
+
+function createAppointmentRecord(payload) {
+  return {
+    id: generateAppointmentId(),
+    status: 'pending',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    adminNote: '',
+    ...payload
+  };
+}
+
+// Creation publique d'un rendez-vous depuis le site.
+async function handleCreateAppointment(request, response) {
+  let body;
+
+  try {
+    body = await readBody(request);
+  } catch (error) {
+    sendJson(response, 400, { error: error.message === 'Payload too large' ? 'Charge utile trop volumineuse.' : 'Corps JSON invalide.' });
+    return;
+  }
+
+  const payload = normalizeAppointmentPayload(body);
+  const errors = validateAppointmentPayload(payload);
+
+  if (errors.length) {
+    sendJson(response, 422, { error: errors[0], details: errors });
+    return;
+  }
+
+  const appointments = readAppointments();
+
+  if (isDuplicateSlot(appointments, payload)) {
+    sendJson(response, 409, {
+      error: 'Ce creneau est deja reserve pour ce medecin. Merci de choisir un autre horaire.'
+    });
+    return;
+  }
+
+  const appointment = createAppointmentRecord(payload);
+  appointments.push(appointment);
+  writeAppointments(sortAppointments(appointments));
+  LAST_APPOINTMENT_ID.value = appointment.id;
+
+  await dispatchNotifications('appointment.created', appointment);
+
+  sendJson(response, 201, { appointment });
+}
+
+// Mise a jour admin d'un rendez-vous existant.
+async function handleUpdateAppointment(request, response, appointmentId) {
+  let body;
+
+  try {
+    body = await readBody(request);
+  } catch (error) {
+    sendJson(response, 400, { error: error.message === 'Payload too large' ? 'Charge utile trop volumineuse.' : 'Corps JSON invalide.' });
+    return;
+  }
+
+  const appointments = readAppointments();
+  const currentAppointment = getAppointmentById(appointments, appointmentId);
+
+  if (!currentAppointment) {
+    sendJson(response, 404, { error: 'Rendez-vous introuvable.' });
+    return;
+  }
+
+  const hasOwn = (key) => Object.prototype.hasOwnProperty.call(body, key);
+  const nextStatus = hasOwn('status') ? sanitize(body.status) : currentAppointment.status;
+  const nextAdminNote = hasOwn('adminNote') ? sanitize(body.adminNote) : currentAppointment.adminNote;
+  const nextDate = hasOwn('date') ? sanitize(body.date) : currentAppointment.date;
+  const nextTime = hasOwn('time') ? sanitize(body.time) : currentAppointment.time;
+  const nextDoctor = hasOwn('doctor') ? sanitize(body.doctor) : currentAppointment.doctor;
+  const nextService = hasOwn('service') ? sanitize(body.service) : currentAppointment.service;
+
+  const nextAppointment = {
+    ...currentAppointment,
+    status: nextStatus,
+    adminNote: nextAdminNote,
+    date: nextDate,
+    time: nextTime,
+    doctor: nextDoctor,
+    service: nextService,
+    updatedAt: new Date().toISOString()
+  };
+
+  const allowedStatuses = ['pending', 'confirmed', 'completed', 'cancelled'];
+  if (!allowedStatuses.includes(nextAppointment.status)) {
+    sendJson(response, 422, { error: 'Statut invalide.' });
+    return;
+  }
+
+  if (!toDate(nextAppointment.date)) {
+    sendJson(response, 422, { error: 'La date du rendez-vous est invalide.' });
+    return;
+  }
+
+  if (!isValidTime(nextAppointment.time)) {
+    sendJson(response, 422, { error: 'L heure du rendez-vous est invalide.' });
+    return;
+  }
+
+  if (nextAppointment.status !== 'cancelled' && isPastSlot(nextAppointment.date, nextAppointment.time)) {
+    sendJson(response, 422, { error: 'Le creneau choisi est deja passe.' });
+    return;
+  }
+
+  if (nextAppointment.status !== 'cancelled' && isDuplicateSlot(appointments, nextAppointment, currentAppointment.id)) {
+    sendJson(response, 409, {
+      error: 'Ce nouveau creneau est deja reserve pour ce medecin.'
+    });
+    return;
+  }
+
+  const updatedAppointments = appointments.map((appointment) =>
+    appointment.id === currentAppointment.id ? nextAppointment : appointment
+  );
+
+  writeAppointments(sortAppointments(updatedAppointments));
+  await dispatchNotifications('appointment.updated', nextAppointment);
+
+  sendJson(response, 200, { appointment: nextAppointment });
+}
+
+// Suppression reservee aux dossiers clos pour eviter la perte de demandes actives.
+async function handleDeleteAppointment(response, appointmentId) {
+  const appointments = readAppointments();
+  const currentAppointment = getAppointmentById(appointments, appointmentId);
+
+  if (!currentAppointment) {
+    sendJson(response, 404, { error: 'Rendez-vous introuvable.' });
+    return;
+  }
+
+  if (!['completed', 'cancelled'].includes(currentAppointment.status)) {
+    sendJson(response, 422, {
+      error: 'Seuls les rendez-vous termines ou annules peuvent etre supprimes.'
+    });
+    return;
+  }
+
+  const remainingAppointments = appointments.filter((appointment) => appointment.id !== currentAppointment.id);
+  writeAppointments(sortAppointments(remainingAppointments));
+  appendNotificationLog('admin', 'appointment.deleted', currentAppointment, {
+    deleted: true
+  });
+
+  sendJson(response, 200, {
+    deleted: true,
+    appointmentId: currentAppointment.id
+  });
+}
+
+function filterAppointments(appointments, searchParams) {
+  const status = sanitize(searchParams.get('status'));
+  const doctor = sanitize(searchParams.get('doctor'));
+  const date = sanitize(searchParams.get('date'));
+
+  return appointments.filter((appointment) => {
+    if (status && appointment.status !== status) {
+      return false;
+    }
+
+    if (doctor && appointment.doctor !== doctor) {
+      return false;
+    }
+
+    if (date && appointment.date !== date) {
+      return false;
+    }
+
+    return true;
+  });
+}
+
+// Routeur API principal. Toute nouvelle fonctionnalite serveur
+// doit idealement etre declaree ici.
+async function handleApi(request, response, requestUrl) {
+  const pathname = requestUrl.pathname;
+
+  if (request.method === 'GET' && pathname === '/api/health') {
+    sendJson(response, 200, {
+      status: 'ok',
+      now: new Date().toISOString(),
+      lastAppointmentId: LAST_APPOINTMENT_ID.value
+    });
+    return true;
+  }
+
+  if (request.method === 'GET' && pathname === '/api/admin/session') {
+    sendJson(response, 200, {
+      authenticated: hasValidAdminSession(request)
+    });
+    return true;
+  }
+
+  if (request.method === 'POST' && pathname === '/api/admin/login') {
+    let body;
+
+    try {
+      body = await readBody(request);
+    } catch (error) {
+      sendJson(response, 400, {
+        error: error.message === 'Payload too large' ? 'Charge utile trop volumineuse.' : 'Corps JSON invalide.'
+      });
+      return true;
+    }
+
+    const password = sanitize(body.password);
+
+    if (!password || password !== ADMIN_PASSWORD) {
+      sendJson(response, 401, {
+        error: 'Mot de passe administrateur invalide.'
+      });
+      return true;
+    }
+
+    const token = createAdminSession();
+    sendJson(
+      response,
+      200,
+      {
+        authenticated: true
+      },
+      {
+        'Set-Cookie': buildSessionCookie(token, Math.floor(ADMIN_SESSION_TTL_MS / 1000))
+      }
+    );
+    return true;
+  }
+
+  if (request.method === 'POST' && pathname === '/api/admin/logout') {
+    clearAdminSession(request);
+    sendJson(
+      response,
+      200,
+      {
+        authenticated: false
+      },
+      {
+        'Set-Cookie': buildSessionCookie('', 0)
+      }
+    );
+    return true;
+  }
+
+  if (request.method === 'GET' && pathname === '/api/admin/appointments') {
+    if (!requireAdminAuth(request, response)) {
+      return true;
+    }
+
+    const appointments = sortAppointments(filterAppointments(readAppointments(), requestUrl.searchParams));
+    sendJson(response, 200, { appointments });
+    return true;
+  }
+
+  if (request.method === 'POST' && pathname === '/api/appointments') {
+    await handleCreateAppointment(request, response);
+    return true;
+  }
+
+  if (request.method === 'POST' && pathname === '/api/contact') {
+    await handleContactSubmission(request, response);
+    return true;
+  }
+
+  if (request.method === 'POST' && pathname === '/api/newsletter') {
+    await handleNewsletterSubscription(request, response);
+    return true;
+  }
+
+  if (request.method === 'POST' && pathname === '/api/comments') {
+    await handleCommentSubmission(request, response);
+    return true;
+  }
+
+  const adminAppointmentMatch = pathname.match(/^\/api\/admin\/appointments\/([^/]+)$/);
+  if (adminAppointmentMatch) {
+    if (!requireAdminAuth(request, response)) {
+      return true;
+    }
+
+    const appointmentId = decodeURIComponent(adminAppointmentMatch[1]);
+
+    if (request.method === 'PATCH') {
+      await handleUpdateAppointment(request, response, appointmentId);
+      return true;
+    }
+
+    if (request.method === 'DELETE') {
+      await handleDeleteAppointment(response, appointmentId);
+      return true;
+    }
+  }
+
+  const appointmentMatch = pathname.match(/^\/api\/appointments\/([^/]+)$/);
+  if (appointmentMatch) {
+    const appointmentId = decodeURIComponent(appointmentMatch[1]);
+
+    if (request.method === 'GET') {
+      const appointment = getAppointmentById(readAppointments(), appointmentId);
+
+      if (!appointment) {
+        sendJson(response, 404, { error: 'Rendez-vous introuvable.' });
+        return true;
+      }
+
+      sendJson(response, 200, { appointment });
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Protege le serveur statique contre les chemins sortant du dossier projet.
+function safeStaticPath(requestPathname) {
+  let relativePath = requestPathname === '/' ? '/index.html' : requestPathname;
+
+  try {
+    relativePath = decodeURIComponent(relativePath);
+  } catch (error) {
+    return null;
+  }
+
+  relativePath = relativePath.replace(/^[/\\]+/, '');
+
+  const normalized = path.normalize(relativePath).replace(/^(\.\.[/\\])+/, '');
+  const absolutePath = path.join(ROOT_DIR, normalized);
+
+  if (!absolutePath.startsWith(ROOT_DIR)) {
+    return null;
+  }
+
+  return absolutePath;
+}
+
+// Sert les pages HTML, JS, CSS et images depuis le dossier du projet.
+function serveStaticFile(requestUrl, response) {
+  const filePath = safeStaticPath(requestUrl.pathname);
+
+  if (!filePath) {
+    response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    response.end('Chemin invalide.');
+    return;
+  }
+
+  fs.stat(filePath, (error, stats) => {
+    if (error || !stats.isFile()) {
+      response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      response.end('Fichier introuvable.');
+      return;
+    }
+
+    const extension = path.extname(filePath).toLowerCase();
+    const contentType = MIME_TYPES[extension] || 'application/octet-stream';
+
+    response.writeHead(200, {
+      'Content-Type': contentType,
+      'Cache-Control': extension === '.html' ? 'no-store' : 'public, max-age=3600'
+    });
+
+    fs.createReadStream(filePath).pipe(response);
+  });
+}
+
+function createAppServer() {
+  return http.createServer(async (request, response) => {
+    const requestUrl = new URL(request.url, `http://${request.headers.host || `${HOST}:${PORT}`}`);
+
+    try {
+      if (requestUrl.pathname.startsWith('/api/')) {
+        const handled = await handleApi(request, response, requestUrl);
+
+        if (!handled) {
+          sendJson(response, 404, { error: 'Route API introuvable.' });
+        }
+
+        return;
+      }
+
+      serveStaticFile(requestUrl, response);
+    } catch (error) {
+      sendJson(response, 500, { error: 'Erreur interne du serveur.', details: error.message });
+    }
+  });
+}
+
+function reportServerError(error, host = HOST, port = PORT) {
+  if (error.code === 'EADDRINUSE') {
+    console.error(`Erreur: le port ${port} est deja utilise. Fermez l'autre processus ou changez le port avec PORT=xxxx.`);
+  } else {
+    console.error('Erreur serveur:', error.message);
+  }
+}
+
+function startServer(host = HOST, port = PORT) {
+  const server = createAppServer();
+
+  server.on('error', (error) => {
+    reportServerError(error, host, port);
+    process.exit(1);
+  });
+
+  server.listen(port, host, () => {
+    ensureDataStore();
+    console.log(`Clinique Mamou server running at http://${host}:${port}`);
+  });
+
+  return server;
+}
+
+module.exports = {
+  createAppServer,
+  closeDataStore,
+  ensureDataStore,
+  startServer
+};
+
+if (require.main === module) {
+  startServer();
+}

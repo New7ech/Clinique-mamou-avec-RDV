@@ -1,0 +1,10 @@
+node_modules/
+
+data/*
+!data/.gitkeep
+
+server.local.ps1
+.env
+.env.local
+
+*.log

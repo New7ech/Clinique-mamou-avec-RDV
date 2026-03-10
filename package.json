@@ -1,0 +1,10 @@
+{
+  "name": "clinique-mamou-rdv",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Site et API de rendez-vous pour la Clinique Medicale Mamou SARL",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test --test-isolation=none tests/project.test.mjs"
+  }
+}
