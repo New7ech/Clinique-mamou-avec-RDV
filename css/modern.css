@@ -200,11 +200,12 @@ header {
   position: absolute;
   inset: 0;
   background: linear-gradient(
-    108deg,
-    rgba(5, 13, 31, 0.92) 0%,
-    rgba(15, 35, 70, 0.82) 38%,
-    rgba(26, 58, 107, 0.50) 72%,
-    rgba(8, 145, 178, 0.18) 100%
+    92deg,
+    rgba(6, 18, 44, 0.54) 0%,
+    rgba(15, 35, 70, 0.34) 24%,
+    rgba(26, 58, 107, 0.14) 48%,
+    rgba(8, 145, 178, 0.04) 68%,
+    rgba(8, 145, 178, 0) 100%
   );
   z-index: 1;
 }
@@ -216,7 +217,7 @@ header {
   bottom: -15%;
   width: 48%;
   height: 88%;
-  background: radial-gradient(circle, rgba(34, 211, 238, 0.22) 0%, rgba(34, 211, 238, 0) 72%);
+  background: radial-gradient(circle, rgba(34, 211, 238, 0.12) 0%, rgba(34, 211, 238, 0) 72%);
   pointer-events: none;
   z-index: 1;
 }
@@ -248,23 +249,7 @@ header {
 }
 
 .banner .block::before {
-  content: '';
-  position: absolute;
-  left: -34px;
-  top: -26px;
-  width: 112%;
-  height: calc(100% + 52px);
-  border-radius: 42px;
-  background: linear-gradient(
-    90deg,
-    rgba(6, 18, 44, 0.58) 0%,
-    rgba(15, 35, 70, 0.34) 46%,
-    rgba(8, 145, 178, 0.10) 76%,
-    rgba(8, 145, 178, 0) 100%
-  );
-  filter: blur(18px);
-  opacity: 0.95;
-  pointer-events: none;
+  content: none;
 }
 
 .banner .block h1 {
@@ -276,7 +261,7 @@ header {
   letter-spacing: -0.3px !important;
   color: #ffffff !important;
   max-width: 11ch;
-  text-shadow: 0 12px 32px rgba(0, 0, 0, 0.28) !important;
+  text-shadow: 0 4px 14px rgba(0, 0, 0, 0.30), 0 10px 26px rgba(0, 0, 0, 0.18) !important;
   -webkit-font-smoothing: antialiased !important;
   -moz-osx-font-smoothing: grayscale !important;
 }
@@ -289,6 +274,7 @@ header {
   line-height: 1.85 !important;
   font-weight: 400 !important;
   max-width: 58ch;
+  text-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
 }
 
 .banner .block span.text-sm {
@@ -353,9 +339,9 @@ header {
   gap: 10px;
   padding: 11px 16px;
   border-radius: 999px;
-  background: rgba(7, 18, 44, 0.36);
-  border: 1px solid rgba(255,255,255,0.12);
-  box-shadow: 0 10px 28px rgba(4, 12, 31, 0.10);
+  background: rgba(7, 18, 44, 0.18);
+  border: 1px solid rgba(255,255,255,0.10);
+  box-shadow: 0 8px 20px rgba(4, 12, 31, 0.06);
   color: rgba(255,255,255,0.96);
   font-size: 13px;
   font-weight: 500;
@@ -372,8 +358,8 @@ header {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  background: rgba(8, 145, 178, 0.22);
-  border: 1px solid rgba(34, 211, 238, 0.48);
+  background: rgba(8, 145, 178, 0.14);
+  border: 1px solid rgba(34, 211, 238, 0.32);
   color: #dffcff !important;
   padding: 5px 16px 5px 8px;
   border-radius: 50px;
@@ -382,7 +368,7 @@ header {
   letter-spacing: 2px;
   text-transform: uppercase;
   margin-bottom: 16px;
-  box-shadow: 0 10px 24px rgba(8, 145, 178, 0.18);
+  box-shadow: 0 8px 18px rgba(8, 145, 178, 0.10);
   backdrop-filter: blur(8px);
 }
 
@@ -452,9 +438,9 @@ header {
 }
 
 .banner .btn-solid-white {
-  background: rgba(7, 18, 44, 0.22);
-  border-color: rgba(255,255,255,0.28);
-  box-shadow: 0 12px 30px rgba(4, 12, 31, 0.10);
+  background: rgba(255,255,255,0.08);
+  border-color: rgba(255,255,255,0.24);
+  box-shadow: 0 8px 20px rgba(4, 12, 31, 0.08);
 }
 
 .banner .btn-solid-white:hover {
@@ -1051,7 +1037,6 @@ footer.footer::before {
   .banner            { min-height: 520px; background-position: 62% center !important; }
   .banner .block h1   { font-size: 36px !important; line-height: 1.25 !important; }
   .banner .block      { padding: 24px 0 28px !important; margin: 36px 0 84px; }
-  .banner .block::before { left: -18px; top: -16px; width: 106%; height: calc(100% + 32px); filter: blur(14px); }
   .banner .row        { min-height: auto; }
   .hero-accent::after { bottom: 6px; height: 12px; }
   .hero-lead          { padding-right: 0; }
@@ -1063,7 +1048,6 @@ footer.footer::before {
 
 @media (max-width: 480px) {
   .banner .block     { padding: 22px 0 26px !important; margin: 28px 0 70px; }
-  .banner .block::before { left: -10px; width: 102%; border-radius: 28px; }
   .banner .block h1  { font-size: 28px !important; }
   .hero-badge        { font-size: 10px; letter-spacing: 1.6px; }
   .hero-proof-item   { width: 100%; justify-content: flex-start; }
