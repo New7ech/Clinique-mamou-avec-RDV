@@ -1,63 +1,54 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="fr">
 <head>
   <meta charset="utf-8">
-  <title>Administration des rendez-vous - Clinique Médicale Mamou SARL</title>
+  <title>Administration - {{CLINIC_NAME}}</title>
   <meta http-equiv="X-UA-Compatible" content="IE=edge">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
-  <meta name="description" content="Tableau de bord d'administration des rendez-vous de la Clinique Médicale Mamou SARL">
+  <meta name="description" content="Tableau de bord d'administration de la {{CLINIC_NAME}}">
+  <meta name="robots" content="noindex, nofollow">
   <link rel="shortcut icon" type="image/x-icon" href="/images/favicon.png">
   <link rel="stylesheet" href="plugins/bootstrap/bootstrap.min.css">
   <link rel="stylesheet" href="plugins/icofont/icofont.min.css">
   <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/modern.css">
   <style>
-    .admin-shell {
-      min-height: 100vh;
-      background: #f6f8fb;
-    }
-
-    .admin-card {
-      background: #ffffff;
-      border-radius: 16px;
-      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
-      padding: 24px;
-      margin-bottom: 24px;
-    }
-
-    .admin-stat {
-      border-left: 4px solid #223a66;
-      padding-left: 16px;
-      margin-bottom: 16px;
-    }
-
-    .admin-table td,
-    .admin-table th {
-      vertical-align: top;
-    }
-
-    .admin-table textarea {
-      min-height: 84px;
-      resize: vertical;
-    }
-
-    .admin-muted {
-      color: #6c757d;
-      font-size: 0.95rem;
-    }
+    .admin-shell { min-height: 100vh; background: #f6f8fb; }
+    .admin-card { background: #fff; border-radius: 16px; box-shadow: 0 10px 30px rgba(15,23,42,.08); padding: 24px; margin-bottom: 24px; }
+    .admin-stat { border-left: 4px solid #223a66; padding-left: 16px; }
+    .admin-stat.stat-pending  { border-color: #f6a609; }
+    .admin-stat.stat-confirmed { border-color: #28a745; }
+    .admin-stat.stat-done     { border-color: #6c757d; }
+    .admin-table td, .admin-table th { vertical-align: top; }
+    .admin-table textarea { min-height: 84px; resize: vertical; }
+    .admin-muted { color: #6c757d; font-size: .95rem; }
+    .nav-tabs .nav-link { color: #223a66; font-weight: 600; }
+    .nav-tabs .nav-link.active { background: #223a66; color: #fff; border-color: #223a66; }
+    .settings-section-title { font-size: 1rem; font-weight: 700; color: #223a66; border-bottom: 2px solid #e9ecef; padding-bottom: 8px; margin-bottom: 16px; }
+    .list-editor-item { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .list-editor-item input { flex: 1; }
+    .log-entry { font-size: .82rem; border-bottom: 1px solid #f0f0f0; padding: 6px 0; }
+    .log-entry .log-time { color: #999; min-width: 160px; display: inline-block; }
+    .log-ok  { color: #28a745; }
+    .log-err { color: #dc3545; }
+    .pagination-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    #admin-tabs { border-bottom: 2px solid #dee2e6; }
   </style>
 </head>
 <body class="admin-shell">
+
   <header class="header-top-bar">
     <div class="container py-3">
       <div class="d-flex flex-column flex-lg-row justify-content-between align-items-lg-center">
         <div class="d-flex align-items-center mb-3 mb-lg-0">
-          <img src="images/logo.png" alt="Clinique Mamou" class="img-fluid mr-3" style="max-height: 52px;">
+          <img src="images/logo.png" alt="Clinique Mamou" class="img-fluid mr-3" style="max-height:52px;">
           <div>
-            <h1 class="h4 mb-1">Administration des rendez-vous</h1>
-            <p class="mb-0 admin-muted">Espace interne pour suivre et gérer les demandes reçues depuis le site.</p>
+            <h1 class="h4 mb-1">Administration — Clinique Médicale Mamou</h1>
+            <p class="mb-0 admin-muted">Espace interne pour gérer rendez-vous, paramètres et maintenance.</p>
           </div>
         </div>
         <div class="d-flex align-items-center">
+          <span id="admin-role-badge" class="badge ml-2 mr-3" style="display:none; font-size:.85rem; padding:.45em .9em;"></span>
           <button id="admin-logout" class="btn btn-main mr-2" type="button" style="display:none;">
             Déconnexion <i class="icofont-logout ml-2"></i>
           </button>
@@ -73,12 +64,12 @@
     <div class="container">
       <div id="admin-feedback" class="alert" style="display:none;" role="alert"></div>
 
-      <!-- Carte de connexion admin. Le mot de passe est vérifié par le backend. -->
+      <!-- Connexion -->
       <div id="admin-auth-card" class="admin-card">
         <div class="row align-items-center">
           <div class="col-lg-7 mb-4 mb-lg-0">
             <h3 class="mb-2">Connexion administrateur</h3>
-            <p class="mb-0 admin-muted">Saisissez le mot de passe admin pour consulter et gérer les rendez-vous.</p>
+            <p class="mb-0 admin-muted">Saisissez le mot de passe admin pour gérer la clinique.</p>
           </div>
           <div class="col-lg-5">
             <div id="admin-auth-feedback" class="alert" style="display:none;" role="alert"></div>
@@ -95,90 +86,306 @@
         </div>
       </div>
 
-      <!-- Tableau de bord admin charge dynamiquement via js/admin-rendezvous.js -->
+      <!-- Tableau de bord (affiché après connexion) -->
       <div id="admin-dashboard" style="display:none;">
-        <div class="admin-card">
-          <div class="row align-items-end">
-            <div class="col-lg-4 mb-3 mb-lg-0">
-              <label for="status-filter" class="font-weight-bold">Filtrer par statut</label>
-              <select id="status-filter" class="form-control">
-                <option value="all">Tous les statuts</option>
-                <option value="pending">En attente</option>
-                <option value="confirmed">Confirmés</option>
-                <option value="completed">Terminés</option>
-                <option value="cancelled">Annulés</option>
-              </select>
+
+        <!-- Navigation par onglets -->
+        <ul class="nav nav-tabs mb-0" id="admin-tabs" role="tablist">
+          <li class="nav-item">
+            <a class="nav-link active" id="tab-rdv-link" data-toggle="tab" href="#tab-rdv" role="tab">
+              <i class="icofont-calendar mr-1"></i> Rendez-vous
+            </a>
+          </li>
+          <li class="nav-item" id="tab-settings-li">
+            <a class="nav-link" id="tab-settings-link" data-toggle="tab" href="#tab-settings" role="tab">
+              <i class="icofont-settings mr-1"></i> Paramètres
+              <span class="badge badge-warning ml-1" style="font-size:.7rem; vertical-align:middle;">Super Admin</span>
+            </a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link" id="tab-maintenance-link" data-toggle="tab" href="#tab-maintenance" role="tab">
+              <i class="icofont-tools-alt-2 mr-1"></i> Maintenance
+            </a>
+          </li>
+        </ul>
+
+        <div class="tab-content pt-4">
+
+          <!-- ══════════ ONGLET RENDEZ-VOUS ══════════ -->
+          <div class="tab-pane fade show active" id="tab-rdv" role="tabpanel">
+
+            <!-- Filtres -->
+            <div class="admin-card">
+              <div class="row align-items-end">
+                <div class="col-lg-3 mb-3 mb-lg-0">
+                  <label for="status-filter" class="font-weight-bold">Statut</label>
+                  <select id="status-filter" class="form-control">
+                    <option value="all">Tous les statuts</option>
+                    <option value="pending">En attente</option>
+                    <option value="confirmed">Confirmés</option>
+                    <option value="completed">Terminés</option>
+                    <option value="cancelled">Annulés</option>
+                  </select>
+                </div>
+                <div class="col-lg-3 mb-3 mb-lg-0">
+                  <label for="doctor-filter" class="font-weight-bold">Médecin</label>
+                  <select id="doctor-filter" class="form-control">
+                    <option value="">Tous les médecins</option>
+                  </select>
+                </div>
+                <div class="col-lg-3 mb-3 mb-lg-0">
+                  <label for="date-filter" class="font-weight-bold">Date</label>
+                  <input id="date-filter" type="date" class="form-control">
+                </div>
+                <div class="col-lg-3 text-lg-right">
+                  <button id="refresh-admin" class="btn btn-main btn-round-full" type="button">
+                    Actualiser <i class="icofont-refresh ml-2"></i>
+                  </button>
+                </div>
+              </div>
             </div>
-            <div class="col-lg-4 mb-3 mb-lg-0">
-              <label for="doctor-filter" class="font-weight-bold">Filtrer par médecin</label>
-              <select id="doctor-filter" class="form-control">
-                <option value="">Tous les médecins</option>
-              </select>
+
+            <!-- Statistiques -->
+            <div class="row">
+              <div class="col-lg-3 col-md-6 mb-4">
+                <div class="admin-card admin-stat mb-0">
+                  <p class="text-uppercase mb-1 admin-muted">Total</p>
+                  <h2 class="mb-0" id="stat-total">0</h2>
+                </div>
+              </div>
+              <div class="col-lg-3 col-md-6 mb-4">
+                <div class="admin-card admin-stat stat-pending mb-0">
+                  <p class="text-uppercase mb-1 admin-muted">En attente</p>
+                  <h2 class="mb-0" id="stat-pending">0</h2>
+                </div>
+              </div>
+              <div class="col-lg-3 col-md-6 mb-4">
+                <div class="admin-card admin-stat stat-confirmed mb-0">
+                  <p class="text-uppercase mb-1 admin-muted">Confirmés</p>
+                  <h2 class="mb-0" id="stat-confirmed">0</h2>
+                </div>
+              </div>
+              <div class="col-lg-3 col-md-6 mb-4">
+                <div class="admin-card admin-stat stat-done mb-0">
+                  <p class="text-uppercase mb-1 admin-muted">Terminés / Annulés</p>
+                  <h2 class="mb-0"><span id="stat-completed">0</span> / <span id="stat-cancelled">0</span></h2>
+                </div>
+              </div>
             </div>
-            <div class="col-lg-4 text-lg-right">
-              <button id="refresh-admin" class="btn btn-main btn-round-full" type="button">
-                Actualiser <i class="icofont-refresh ml-2"></i>
+
+            <!-- Tableau des rendez-vous -->
+            <div class="admin-card">
+              <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+                <div>
+                  <h3 class="mb-1">Liste des rendez-vous</h3>
+                  <p class="mb-0 admin-muted">Mettez à jour le statut, contactez le patient, supprimez les dossiers clos.</p>
+                </div>
+                <span class="badge badge-light px-3 py-2" id="appointments-count">0 rendez-vous</span>
+              </div>
+
+              <div class="table-responsive">
+                <table class="table table-bordered admin-table">
+                  <thead class="thead-light">
+                    <tr>
+                      <th>Rendez-vous</th>
+                      <th>Patient</th>
+                      <th>Créneau</th>
+                      <th>Suivi</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="appointments-table-body">
+                    <tr>
+                      <td colspan="5" class="text-center admin-muted">Chargement des rendez-vous...</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <!-- Pagination -->
+              <div id="pagination-bar" class="pagination-bar mt-3" style="display:none;">
+                <button id="page-prev" class="btn btn-sm btn-outline-secondary" type="button">
+                  <i class="icofont-simple-left"></i> Précédent
+                </button>
+                <span id="page-info" class="admin-muted px-2">Page 1 / 1</span>
+                <button id="page-next" class="btn btn-sm btn-outline-secondary" type="button">
+                  Suivant <i class="icofont-simple-right"></i>
+                </button>
+                <select id="page-size" class="form-control form-control-sm" style="width:auto;">
+                  <option value="20">20 / page</option>
+                  <option value="50" selected>50 / page</option>
+                  <option value="100">100 / page</option>
+                </select>
+              </div>
+            </div>
+          </div><!-- /tab-rdv -->
+
+          <!-- ══════════ ONGLET PARAMÈTRES ══════════ -->
+          <div class="tab-pane fade" id="tab-settings" role="tabpanel">
+            <div id="settings-feedback" class="alert" style="display:none;" role="alert"></div>
+
+            <!-- Informations de la clinique -->
+            <div class="admin-card">
+              <h4 class="settings-section-title"><i class="icofont-hospital mr-2"></i>Informations de la clinique</h4>
+              <div class="row">
+                <div class="col-lg-6">
+                  <div class="form-group">
+                    <label class="font-weight-bold">Nom de la clinique</label>
+                    <input id="cfg-clinic-name" type="text" class="form-control" placeholder="Ex: {{CLINIC_NAME}}">
+                  </div>
+                </div>
+                <div class="col-lg-6">
+                  <div class="form-group">
+                    <label class="font-weight-bold">Slogan</label>
+                    <input id="cfg-clinic-tagline" type="text" class="form-control" placeholder="Ex: Votre santé, notre priorité">
+                  </div>
+                </div>
+                <div class="col-lg-6">
+                  <div class="form-group">
+                    <label class="font-weight-bold">Téléphone principal</label>
+                    <input id="cfg-clinic-phone" type="text" class="form-control" placeholder="{{CLINIC_PHONE}}">
+                  </div>
+                </div>
+                <div class="col-lg-6">
+                  <div class="form-group">
+                    <label class="font-weight-bold">Téléphone secondaire</label>
+                    <input id="cfg-clinic-phone-alt" type="text" class="form-control" placeholder="{{CLINIC_PHONE_ALT}}">
+                  </div>
+                </div>
+                <div class="col-lg-6">
+                  <div class="form-group">
+                    <label class="font-weight-bold">Email</label>
+                    <input id="cfg-clinic-email" type="email" class="form-control" placeholder="{{CLINIC_EMAIL}}">
+                  </div>
+                </div>
+                <div class="col-lg-6">
+                  <div class="form-group">
+                    <label class="font-weight-bold">Numéro WhatsApp</label>
+                    <input id="cfg-clinic-whatsapp" type="text" class="form-control" placeholder="{{CLINIC_PHONE}}">
+                  </div>
+                </div>
+                <div class="col-lg-8">
+                  <div class="form-group">
+                    <label class="font-weight-bold">Adresse</label>
+                    <input id="cfg-clinic-address" type="text" class="form-control" placeholder="Parcelle 20, Lot 35, Section BX secteur 10">
+                  </div>
+                </div>
+                <div class="col-lg-4">
+                  <div class="form-group">
+                    <label class="font-weight-bold">Ville / Pays</label>
+                    <input id="cfg-clinic-city" type="text" class="form-control" placeholder="Koudougou, Burkina Faso">
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Horaires -->
+            <div class="admin-card">
+              <h4 class="settings-section-title"><i class="icofont-clock-time mr-2"></i>Horaires d'ouverture</h4>
+              <div class="row" id="hours-editor">
+                <!-- Généré par JS -->
+              </div>
+            </div>
+
+            <!-- Médecins -->
+            <div class="admin-card">
+              <h4 class="settings-section-title"><i class="icofont-doctor-alt mr-2"></i>Médecins disponibles</h4>
+              <p class="admin-muted mb-3">Un médecin par ligne. Les modifications seront disponibles immédiatement dans le formulaire de rendez-vous.</p>
+              <div id="doctors-editor"></div>
+              <button class="btn btn-sm btn-outline-primary mt-2" type="button" id="add-doctor-btn">
+                <i class="icofont-plus mr-1"></i> Ajouter un médecin
               </button>
             </div>
-          </div>
-        </div>
 
-        <div class="row">
-          <div class="col-lg-3 col-md-6">
-            <div class="admin-card admin-stat">
-              <p class="text-uppercase mb-1 admin-muted">Total</p>
-              <h2 class="mb-0" id="stat-total">0</h2>
+            <!-- Services -->
+            <div class="admin-card">
+              <h4 class="settings-section-title"><i class="icofont-stethoscope-alt mr-2"></i>Services proposés</h4>
+              <p class="admin-muted mb-3">Un service par ligne. Mis à jour immédiatement dans le formulaire de rendez-vous.</p>
+              <div id="services-editor"></div>
+              <button class="btn btn-sm btn-outline-primary mt-2" type="button" id="add-service-btn">
+                <i class="icofont-plus mr-1"></i> Ajouter un service
+              </button>
             </div>
-          </div>
-          <div class="col-lg-3 col-md-6">
-            <div class="admin-card admin-stat">
-              <p class="text-uppercase mb-1 admin-muted">En attente</p>
-              <h2 class="mb-0" id="stat-pending">0</h2>
-            </div>
-          </div>
-          <div class="col-lg-3 col-md-6">
-            <div class="admin-card admin-stat">
-              <p class="text-uppercase mb-1 admin-muted">Confirmés</p>
-              <h2 class="mb-0" id="stat-confirmed">0</h2>
-            </div>
-          </div>
-          <div class="col-lg-3 col-md-6">
-            <div class="admin-card admin-stat">
-              <p class="text-uppercase mb-1 admin-muted">Terminés / Annulés</p>
-              <h2 class="mb-0"><span id="stat-completed">0</span> / <span id="stat-cancelled">0</span></h2>
-            </div>
-          </div>
-        </div>
 
-        <div class="admin-card">
-          <div class="d-flex justify-content-between align-items-center mb-3">
-            <div>
-              <h3 class="mb-1">Liste des rendez-vous</h3>
-              <p class="mb-0 admin-muted">Mettez à jour le suivi, contactez le patient puis supprimez les dossiers terminés ou annulés.</p>
+            <div class="text-right">
+              <button id="save-settings-btn" class="btn btn-main btn-round-full" type="button">
+                Enregistrer les paramètres <i class="icofont-check ml-2"></i>
+              </button>
             </div>
-            <span class="badge badge-light px-3 py-2" id="appointments-count">0 rendez-vous</span>
-          </div>
+          </div><!-- /tab-settings -->
 
-          <div class="table-responsive">
-            <table class="table table-bordered admin-table">
-              <thead class="thead-light">
-                <tr>
-                  <th>Rendez-vous</th>
-                  <th>Patient</th>
-                  <th>Créneau</th>
-                  <th>Suivi</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody id="appointments-table-body">
-                <tr>
-                  <td colspan="5" class="text-center admin-muted">Chargement des rendez-vous...</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
+          <!-- ══════════ ONGLET MAINTENANCE ══════════ -->
+          <div class="tab-pane fade" id="tab-maintenance" role="tabpanel">
+            <div id="maintenance-feedback" class="alert" style="display:none;" role="alert"></div>
+
+            <!-- Actions -->
+            <div class="admin-card">
+              <h4 class="settings-section-title"><i class="icofont-tools mr-2"></i>Actions de maintenance</h4>
+              <div class="row">
+                <div class="col-lg-4 mb-3">
+                  <div class="border rounded p-3 h-100">
+                    <h5 class="mb-2"><i class="icofont-download text-primary mr-2"></i>Export CSV</h5>
+                    <p class="admin-muted mb-3">Télécharge tous les rendez-vous dans un fichier Excel/CSV.</p>
+                    <a id="export-csv-btn" href="/api/admin/export" class="btn btn-main btn-round-full btn-sm">
+                      Télécharger CSV <i class="icofont-download ml-1"></i>
+                    </a>
+                  </div>
+                </div>
+                <div class="col-lg-4 mb-3">
+                  <div class="border rounded p-3 h-100">
+                    <h5 class="mb-2"><i class="icofont-database text-success mr-2"></i>Sauvegarde base de données</h5>
+                    <p class="admin-muted mb-3">Crée une copie de sécurité de la base SQLite dans le dossier <code>data/backups/</code>.</p>
+                    <button id="backup-db-btn" class="btn btn-main btn-round-full btn-sm" type="button">
+                      Lancer la sauvegarde <i class="icofont-database ml-1"></i>
+                    </button>
+                  </div>
+                </div>
+                <div class="col-lg-4 mb-3">
+                  <div class="border rounded p-3 h-100">
+                    <h5 class="mb-2"><i class="icofont-chart-bar-graph text-warning mr-2"></i>Statistiques détaillées</h5>
+                    <p class="admin-muted mb-3">Vue synthétique de l'activité: rendez-vous par médecin, par service, ce mois-ci.</p>
+                    <button id="load-stats-btn" class="btn btn-main btn-round-full btn-sm" type="button">
+                      Charger les statistiques <i class="icofont-chart-bar-graph ml-1"></i>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Statistiques détaillées -->
+            <div id="stats-panel" class="admin-card" style="display:none;">
+              <h4 class="settings-section-title"><i class="icofont-chart-bar-graph mr-2"></i>Statistiques d'activité</h4>
+              <div id="stats-content"></div>
+            </div>
+
+            <!-- Journal -->
+            <div class="admin-card">
+              <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+                <h4 class="settings-section-title mb-0"><i class="icofont-list mr-2"></i>Journal des événements</h4>
+                <div class="d-flex align-items-center gap-2">
+                  <select id="log-file-select" class="form-control form-control-sm mr-2" style="width:auto;">
+                    <option value="notifications">Notifications RDV</option>
+                    <option value="submissions">Formulaires</option>
+                  </select>
+                  <select id="log-limit-select" class="form-control form-control-sm mr-2" style="width:auto;">
+                    <option value="20">20 entrées</option>
+                    <option value="50" selected>50 entrées</option>
+                    <option value="100">100 entrées</option>
+                  </select>
+                  <button id="load-logs-btn" class="btn btn-main btn-sm" type="button">
+                    Afficher <i class="icofont-refresh ml-1"></i>
+                  </button>
+                </div>
+              </div>
+              <div id="logs-content">
+                <p class="admin-muted text-center">Cliquez sur «&nbsp;Afficher&nbsp;» pour charger le journal.</p>
+              </div>
+            </div>
+
+          </div><!-- /tab-maintenance -->
+
+        </div><!-- tab-content -->
+      </div><!-- admin-dashboard -->
     </div>
   </main>
 

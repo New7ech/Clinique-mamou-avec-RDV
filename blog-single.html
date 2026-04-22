@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 
 <!--
  // WEBSITE: https://themefisher.com
@@ -14,16 +14,16 @@
 	<!-- Basic Page Needs
   ================================================== -->
 	<meta charset="utf-8">
-	<title>Clinique Médicale Mamou SARL - Santé &amp; Soins Médicaux</title>
+	<title>{{CLINIC_NAME}} - Santé &amp; Soins Médicaux</title>
 
 	<!-- Mobile Specific Metas
   ================================================== -->
 	<meta http-equiv="X-UA-Compatible" content="IE=edge">
 	<meta name="description"
-		content="Clinique Médicale Mamou SARL - Services de santé à Koudougou (Parcelle 20, Lot 35, Section BX secteur 10)">
+		content="{{CLINIC_NAME}} - Services de santé à Koudougou (Parcelle 20, Lot 35, Section BX secteur 10)">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
-	<meta name="author" content="Clinique Médicale Mamou SARL">
-	<meta name="generator" content="Clinique Médicale Mamou SARL - Site officiel">
+	<meta name="author" content="{{CLINIC_NAME}}">
+	<meta name="generator" content="{{CLINIC_NAME}} - Site officiel">
 
 	<!-- Favicon -->
 	<link rel="shortcut icon" type="image/x-icon" href="/images/favicon.png" />
@@ -38,6 +38,7 @@
 
 	<!-- Main Stylesheet -->
 	<link rel="stylesheet" href="css/style.css">
+	<link rel="stylesheet" href="css/modern.css">
 
 </head>
 
@@ -49,17 +50,17 @@
 				<div class="row align-items-center">
 					<div class="col-lg-6">
 						<ul class="top-bar-info list-inline-item pl-0 mb-0">
-							<li class="list-inline-item"><a href="mailto:contact@cliniquemamou.bf"><i
-										class="icofont-support-faq mr-2"></i>contact@cliniquemamou.bf</a></li>
+							<li class="list-inline-item"><a href="{{CLINIC_EMAIL_MAILTO}}"><i
+										class="icofont-support-faq mr-2"></i>{{CLINIC_EMAIL}}</a></li>
 							<li class="list-inline-item"><i class="icofont-location-pin mr-2"></i>Koudougou, Parcelle
 								20, Lot 35, Section BX secteur 10, Burkina Faso </li>
 						</ul>
 					</div>
 					<div class="col-lg-6">
 						<div class="text-lg-right top-right-bar mt-2 mt-lg-0">
-							<a href="tel:+22657571986">
+							<a href="{{CLINIC_PHONE_TEL}}">
 								<span>Appeler maintenant : </span>
-								<span class="h4">+226 57 57 19 86</span>
+								<span class="h4">{{CLINIC_PHONE}}</span>
 							</a>
 						</div>
 					</div>
@@ -186,7 +187,7 @@
 									<p class="lead mb-4">Un cadre propre, organisé et bien équipé améliore la qualité
 										des soins et la sécurité des patients.</p>
 
-									<p>À la Clinique Médicale Mamou SARL, nous investissons dans des équipements fiables
+									<p>À la {{CLINIC_NAME}}, nous investissons dans des équipements fiables
 										pour renforcer le diagnostic, accélérer la prise en charge et améliorer le
 										confort des usagers. Cette approche nous permet d'assurer des soins plus précis
 										et mieux coordonnés.</p>
@@ -411,7 +412,7 @@
 
 							<div class="sidebar-contatct-info mt-4">
 								<p class="mb-0">Besoin d'une aide urgente ?</p>
-								<h3>57571986</h3>
+								<h3>{{CLINIC_PHONE_LOCAL}}</h3>
 							</div>
 						</div>
 
@@ -431,18 +432,18 @@
 						<div class="logo mb-4">
 							<img src="images/logo.png" alt="" class="img-fluid">
 						</div>
-						<p>La Clinique Médicale Mamou SARL offre des soins complets à Koudougou, conformément à ses
+						<p>La {{CLINIC_NAME}} offre des soins complets à Koudougou, conformément à ses
 							statuts.</p>
 
 						<ul class="list-inline footer-socials mt-4">
 							<li class="list-inline-item">
-								<a href="https://www.facebook.com/#"><i class="icofont-facebook"></i></a>
+								<a href="{{CLINIC_SOCIAL_FACEBOOK}}"><i class="icofont-facebook"></i></a>
 							</li>
 							<li class="list-inline-item">
-								<a href="https://twitter.com/#"><i class="icofont-twitter"></i></a>
+								<a href="{{CLINIC_SOCIAL_TWITTER}}"><i class="icofont-twitter"></i></a>
 							</li>
 							<li class="list-inline-item">
-								<a href="https://www.linkedin.com/#"><i class="icofont-linkedin"></i></a>
+								<a href="{{CLINIC_SOCIAL_LINKEDIN}}"><i class="icofont-linkedin"></i></a>
 							</li>
 						</ul>
 					</div>
@@ -488,7 +489,7 @@
 								<i class="icofont-email mr-3"></i>
 								<span class="h6 mb-0">Disponible 7j/7 - 24h/24</span>
 							</div>
-							<h4 class="mt-2"><a href="mailto:contact@cliniquemamou.bf">contact@cliniquemamou.bf</a></h4>
+							<h4 class="mt-2"><a href="{{CLINIC_EMAIL_MAILTO}}">{{CLINIC_EMAIL}}</a></h4>
 						</div>
 
 						<div class="footer-contact-block">
@@ -496,7 +497,7 @@
 								<i class="icofont-support mr-3"></i>
 								<span class="h6 mb-0">7j/7 : 24h/24</span>
 							</div>
-							<h4 class="mt-2"><a href="tel:+226 57 57 19 86">+226 57 57 19 86</a></h4>
+							<h4 class="mt-2"><a href="{{CLINIC_PHONE_TEL}}">{{CLINIC_PHONE}}</a></h4>
 						</div>
 					</div>
 				</div>
@@ -506,7 +507,7 @@
 				<div class="row align-items-center justify-content-between">
 					<div class="col-lg-6">
 						<div class="copyright">
-							Copyright &copy; 2025, Clinique Médicale Mamou SARL - Capital social: 1.000.000 FCFA - Tous
+							Copyright &copy; 2025, {{CLINIC_NAME}} - Capital social: {{CLINIC_CAPITAL_SOCIAL}} - Tous
 							droits réservés
 						</div>
 					</div>

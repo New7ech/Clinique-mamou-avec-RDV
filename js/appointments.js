@@ -349,6 +349,37 @@
     }
   }
 
+  // Charge les services et médecins depuis /api/config et peuple les selects du formulaire.
+  async function loadFormConfig(form) {
+    try {
+      var result = await requestJson('/api/config', { method: 'GET', headers: { Accept: 'application/json' } });
+      var config = result && result.config;
+      if (!config) return;
+
+      var serviceSelect = form.querySelector('[name="service"]');
+      var doctorSelect = form.querySelector('[name="doctor"]');
+
+      if (serviceSelect && Array.isArray(config.services) && config.services.length) {
+        serviceSelect.innerHTML = '<option>Choisir un service</option>' +
+          config.services.map(function (s) { return '<option>' + escapeHtml(s) + '</option>'; }).join('');
+      }
+
+      if (doctorSelect && Array.isArray(config.doctors) && config.doctors.length) {
+        doctorSelect.innerHTML = '<option>Choisir un médecin</option>' +
+          config.doctors.map(function (d) { return '<option>' + escapeHtml(d) + '</option>'; }).join('');
+      }
+
+      if (config.clinic && config.clinic.whatsapp) {
+        CLINIC_WHATSAPP_DIGITS = sanitize(config.clinic.whatsapp).replace(/[^\d]/g, '');
+      }
+      if (config.clinic && config.clinic.phone) {
+        CLINIC_PHONE_LABEL = sanitize(config.clinic.phone);
+      }
+    } catch (error) {
+      // Si l'API est inaccessible, les options statiques du HTML restent en place.
+    }
+  }
+
   // Branche tout le comportement dynamique sur un formulaire de rendez-vous.
   function attachAppointmentForm(form) {
     if (!form || form.getAttribute('data-appointment-ready') === 'true') {
@@ -362,6 +393,7 @@
       dateField.min = new Date().toISOString().split('T')[0];
     }
 
+    loadFormConfig(form);
     ensureWhatsAppShortcut(form);
 
     form.addEventListener('submit', async function (event) {

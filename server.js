@@ -73,6 +73,7 @@ const NOTIFICATIONS_LOG = getConfigValue('NOTIFICATIONS_LOG_PATH', path.join(DAT
 const FORM_SUBMISSIONS_LOG = getConfigValue('FORM_SUBMISSIONS_LOG_PATH', path.join(DATA_DIR, 'form-submissions.log'));
 const LAST_APPOINTMENT_ID = { value: null };
 const ADMIN_PASSWORD = getConfigValue('ADMIN_PASSWORD', 'change-me');
+const SUPER_ADMIN_PASSWORD = getConfigValue('SUPER_ADMIN_PASSWORD', '');
 const ADMIN_SESSION_COOKIE = 'clinique_mamou_admin_session';
 const ADMIN_SESSION_TTL_MS = 1000 * 60 * 60 * 8;
 const ADMIN_SESSIONS = new Map();
@@ -82,6 +83,8 @@ const CLINIC_NOTIFICATION_EMAIL = getConfigValue('CLINIC_NOTIFICATION_EMAIL', 'c
 const CLINIC_REPLY_EMAIL = getConfigValue('CLINIC_REPLY_EMAIL', CLINIC_NOTIFICATION_EMAIL);
 const CLINIC_WHATSAPP_NUMBER = getConfigValue('CLINIC_WHATSAPP_NUMBER', CLINIC_PHONE);
 const PUBLIC_BASE_URL = getConfigValue('PUBLIC_BASE_URL');
+const CLINIC_CONFIG_FILE = path.join(ROOT_DIR, 'clinic-config.json');
+const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 const BREVO_API_URL = getConfigValue('BREVO_API_URL', 'https://api.brevo.com/v3/smtp/email');
 const BREVO_API_KEY = getConfigValue('BREVO_API_KEY');
 const BREVO_SENDER_EMAIL = getConfigValue('BREVO_SENDER_EMAIL', CLINIC_NOTIFICATION_EMAIL);
@@ -89,6 +92,11 @@ const BREVO_SENDER_NAME = getConfigValue('BREVO_SENDER_NAME', CLINIC_NAME);
 const BREVO_SANDBOX = ['1', 'true', 'yes', 'on'].includes(getConfigValue('BREVO_SANDBOX').toLowerCase());
 let APPOINTMENTS_DB = null;
 let APPOINTMENTS_DB_STATEMENTS = null;
+
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const RATE_LIMIT_MAX = 60;
+const RATE_LIMIT_LOGIN_MAX = 5;
+const _rateLimits = new Map();
 
 const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
@@ -321,6 +329,172 @@ function sanitize(value) {
   return String(value || '').trim();
 }
 
+function getSecurityHeaders() {
+  return {
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'X-XSS-Protection': '1; mode=block'
+  };
+}
+
+function getClientIp(request) {
+  const fwd = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || String((request.socket && request.socket.remoteAddress) || 'unknown');
+}
+
+function isRateLimited(request, max) {
+  const key = getClientIp(request);
+  const now = Date.now();
+  const entry = _rateLimits.get(key);
+  if (!entry || entry.resetAt <= now) {
+    _rateLimits.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > max;
+}
+
+function rotateLogIfNeeded(logPath) {
+  try {
+    const stats = fs.statSync(logPath);
+    if (stats.size > 10 * 1024 * 1024) {
+      const date = new Date().toISOString().slice(0, 10);
+      const rotated = logPath.replace(/\.log$/, '.' + date + '.log');
+      fs.renameSync(logPath, rotated);
+      fs.writeFileSync(logPath, '', 'utf8');
+    }
+  } catch (error) {
+    // ignore rotation failures
+  }
+}
+
+function loadClinicConfig() {
+  try {
+    if (fs.existsSync(CLINIC_CONFIG_FILE)) {
+      return JSON.parse(fs.readFileSync(CLINIC_CONFIG_FILE, 'utf8'));
+    }
+  } catch (error) {
+    // fall through to defaults
+  }
+  return null;
+}
+
+function saveClinicConfig(config) {
+  fs.writeFileSync(CLINIC_CONFIG_FILE, JSON.stringify(config, null, 2), 'utf8');
+}
+
+function getDefaultClinicConfig() {
+  return {
+    clinic: {
+      name: CLINIC_NAME,
+      tagline: 'Votre sante, notre priorite',
+      phone: CLINIC_PHONE,
+      phoneAlt: '',
+      email: CLINIC_NOTIFICATION_EMAIL,
+      whatsapp: CLINIC_WHATSAPP_NUMBER,
+      address: 'Koudougou, Parcelle 20, Lot 35, Section BX secteur 10',
+      city: 'Koudougou',
+      country: 'Burkina Faso'
+    },
+    hours: {
+      Lundi: '07:00 - 20:00',
+      Mardi: '07:00 - 20:00',
+      Mercredi: '07:00 - 20:00',
+      Jeudi: '07:00 - 20:00',
+      Vendredi: '07:00 - 18:00',
+      Samedi: '07:00 - 18:00',
+      Dimanche: '08:00 - 14:00'
+    },
+    services: [
+      'Consultations médicales générales et spécialisées',
+      'Soins infirmiers',
+      'Maternité',
+      'Hospitalisation',
+      'Imagerie médicale',
+      "Laboratoire d'analyses biomédicales",
+      'Urgences médicales',
+      'Vaccination'
+    ],
+    doctors: [
+      'Dr KOALA Pegdewendé Arsène (Gérant)',
+      'Dr TRAORE Karim (Gérant adjoint)',
+      'Autre / Non spécifié'
+    ],
+    timeSlots: [
+      '07:00', '07:30', '08:00', '08:30', '09:00', '09:30',
+      '10:00', '10:30', '11:00', '11:30', '12:00', '12:30',
+      '13:00', '13:30', '14:00', '14:30', '15:00', '15:30',
+      '16:00', '16:30', '17:00', '17:30', '18:00', '18:30',
+      '19:00', '19:30'
+    ]
+  };
+}
+
+function getClinicConfig() {
+  return loadClinicConfig() || getDefaultClinicConfig();
+}
+
+function buildTemplateVars() {
+  const config = getClinicConfig();
+  const c = config.clinic || {};
+  const phone = sanitize(c.phone || '');
+  const phoneDigits = phone.replace(/[^\d]/g, '');
+  const phoneLocal = phoneDigits.length >= 8 ? phoneDigits.slice(-8) : phoneDigits;
+  const whatsappDigits = sanitize(c.whatsapp || phone).replace(/[^\d]/g, '');
+  const email = sanitize(c.email || '');
+  const phoneAlt = sanitize(c.phoneAlt || '');
+  const phoneAltLocal = phoneAlt.replace(/[^\d]/g, '').slice(-8);
+
+  const vars = {
+    '{{CLINIC_NAME}}': escapeHtml(c.name || ''),
+    '{{CLINIC_TAGLINE}}': escapeHtml(c.tagline || ''),
+    '{{CLINIC_PHONE}}': escapeHtml(phone),
+    '{{CLINIC_PHONE_ALT}}': escapeHtml(phoneAlt),
+    '{{CLINIC_PHONE_ALT_LOCAL}}': phoneAltLocal,
+    '{{CLINIC_PHONE_DIGITS}}': phoneDigits,
+    '{{CLINIC_PHONE_LOCAL}}': phoneLocal,
+    '{{CLINIC_PHONE_TEL}}': 'tel:+' + phoneDigits,
+    '{{CLINIC_EMAIL}}': escapeHtml(email),
+    '{{CLINIC_EMAIL_MAILTO}}': 'mailto:' + email,
+    '{{CLINIC_WHATSAPP_DIGITS}}': whatsappDigits,
+    '{{CLINIC_ADDRESS}}': escapeHtml(sanitize(c.address || '')),
+    '{{CLINIC_CITY}}': escapeHtml(sanitize(c.city || '')),
+    '{{CLINIC_COUNTRY}}': escapeHtml(sanitize(c.country || '')),
+    '{{CLINIC_CAPITAL_SOCIAL}}': escapeHtml(sanitize(c.capitalSocial || '')),
+    '{{CLINIC_SOCIAL_FACEBOOK}}': sanitize(c.socialFacebook || '#'),
+    '{{CLINIC_SOCIAL_TWITTER}}': sanitize(c.socialTwitter || '#'),
+    '{{CLINIC_SOCIAL_LINKEDIN}}': sanitize(c.socialLinkedin || '#')
+  };
+
+  const hours = config.hours || {};
+  for (const [day, value] of Object.entries(hours)) {
+    vars['{{CLINIC_HOURS_' + day.toUpperCase() + '}}'] = escapeHtml(sanitize(value));
+  }
+
+  return vars;
+}
+
+function injectTemplateVars(html) {
+  const vars = buildTemplateVars();
+  let result = html;
+  for (const [key, value] of Object.entries(vars)) {
+    result = result.split(key).join(value);
+  }
+  return result;
+}
+
+function appointmentsToCsv(appointments) {
+  const headers = ['ID', 'Statut', 'Date', 'Heure', 'Service', 'Medecin', 'Nom', 'Telephone', 'Email', 'Notes', 'Note Admin', 'Cree le', 'Mis a jour le', 'Source'];
+  const csvVal = (v) => '"' + String(v || '').replace(/"/g, '""') + '"';
+  const rows = appointments.map((a) =>
+    [a.id, a.status, a.date, a.time, a.service, a.doctor,
+     a.patientName, a.patientPhone, a.patientEmail, a.notes,
+     a.adminNote, a.createdAt, a.updatedAt, a.source].map(csvVal).join(',')
+  );
+  return '﻿' + [headers.map(csvVal).join(','), ...rows].join('\r\n');
+}
+
 function toDate(dateValue, timeValue = '00:00') {
   if (!dateValue) {
     return null;
@@ -522,6 +696,7 @@ function validateCommentPayload(payload) {
 
 function appendFormSubmission(kind, payload) {
   ensureDataStore();
+  rotateLogIfNeeded(FORM_SUBMISSIONS_LOG);
 
   const entry = {
     id: generateFormSubmissionId(kind),
@@ -571,6 +746,7 @@ function sendJson(response, statusCode, payload) {
   response.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...getSecurityHeaders(),
     ...extraHeaders
   });
   response.end(JSON.stringify(payload));
@@ -610,13 +786,14 @@ function cleanupExpiredAdminSessions() {
   });
 }
 
-function createAdminSession() {
+function createAdminSession(role) {
   cleanupExpiredAdminSessions();
 
   const token = crypto.randomBytes(24).toString('hex');
   ADMIN_SESSIONS.set(token, {
     createdAt: Date.now(),
-    expiresAt: Date.now() + ADMIN_SESSION_TTL_MS
+    expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
+    role: role === 'super_admin' ? 'super_admin' : 'admin'
   });
 
   return token;
@@ -669,6 +846,15 @@ function clearAdminSession(request) {
   }
 }
 
+function getAdminSessionRole(request) {
+  cleanupExpiredAdminSessions();
+  const token = getAdminSessionToken(request);
+  if (!token) return null;
+  const session = ADMIN_SESSIONS.get(token);
+  if (!session || session.expiresAt <= Date.now()) return null;
+  return session.role || 'admin';
+}
+
 function requireAdminAuth(request, response) {
   if (hasValidAdminSession(request)) {
     return true;
@@ -679,6 +865,24 @@ function requireAdminAuth(request, response) {
     code: 'ADMIN_AUTH_REQUIRED'
   });
   return false;
+}
+
+function requireSuperAdminAuth(request, response) {
+  if (!hasValidAdminSession(request)) {
+    sendJson(response, 401, {
+      error: 'Authentification admin requise.',
+      code: 'ADMIN_AUTH_REQUIRED'
+    });
+    return false;
+  }
+  if (getAdminSessionRole(request) !== 'super_admin') {
+    sendJson(response, 403, {
+      error: 'Accès réservé aux super administrateurs.',
+      code: 'SUPER_ADMIN_REQUIRED'
+    });
+    return false;
+  }
+  return true;
 }
 
 function readBody(request) {
@@ -969,6 +1173,7 @@ async function sendBrevoTransactionalEmail(emailPayload, eventName, appointment)
 
 function appendNotificationLog(channel, eventName, appointment, extra = {}) {
   ensureDataStore();
+  rotateLogIfNeeded(NOTIFICATIONS_LOG);
 
   const entry = {
     timestamp: new Date().toISOString(),
@@ -1427,9 +1632,16 @@ async function handleApi(request, response, requestUrl) {
     return true;
   }
 
+  if (request.method === 'GET' && pathname === '/api/config') {
+    sendJson(response, 200, { config: getClinicConfig() });
+    return true;
+  }
+
   if (request.method === 'GET' && pathname === '/api/admin/session') {
+    const authenticated = hasValidAdminSession(request);
     sendJson(response, 200, {
-      authenticated: hasValidAdminSession(request)
+      authenticated,
+      role: authenticated ? getAdminSessionRole(request) : null
     });
     return true;
   }
@@ -1448,19 +1660,24 @@ async function handleApi(request, response, requestUrl) {
 
     const password = sanitize(body.password);
 
-    if (!password || password !== ADMIN_PASSWORD) {
+    const isSuperAdmin = SUPER_ADMIN_PASSWORD && password === SUPER_ADMIN_PASSWORD;
+    const isAdmin = password === ADMIN_PASSWORD;
+
+    if (!password || (!isAdmin && !isSuperAdmin)) {
       sendJson(response, 401, {
         error: 'Mot de passe administrateur invalide.'
       });
       return true;
     }
 
-    const token = createAdminSession();
+    const role = isSuperAdmin ? 'super_admin' : 'admin';
+    const token = createAdminSession(role);
     sendJson(
       response,
       200,
       {
-        authenticated: true
+        authenticated: true,
+        role
       },
       {
         'Set-Cookie': buildSessionCookie(token, Math.floor(ADMIN_SESSION_TTL_MS / 1000))
@@ -1489,8 +1706,12 @@ async function handleApi(request, response, requestUrl) {
       return true;
     }
 
-    const appointments = sortAppointments(filterAppointments(readAppointments(), requestUrl.searchParams));
-    sendJson(response, 200, { appointments });
+    const filtered = sortAppointments(filterAppointments(readAppointments(), requestUrl.searchParams));
+    const page = Math.max(1, Number(requestUrl.searchParams.get('page') || 1));
+    const limit = Math.min(100, Math.max(1, Number(requestUrl.searchParams.get('limit') || 50)));
+    const total = filtered.length;
+    const appointments = filtered.slice((page - 1) * limit, page * limit);
+    sendJson(response, 200, { appointments, total, page, limit, pages: Math.ceil(total / limit) });
     return true;
   }
 
@@ -1550,6 +1771,112 @@ async function handleApi(request, response, requestUrl) {
     }
   }
 
+  if (request.method === 'GET' && pathname === '/api/admin/config') {
+    if (!requireAdminAuth(request, response)) return true;
+    sendJson(response, 200, { config: getClinicConfig() });
+    return true;
+  }
+
+  if (request.method === 'PATCH' && pathname === '/api/admin/config') {
+    if (!requireSuperAdminAuth(request, response)) return true;
+    let body;
+    try { body = await readBody(request); } catch (error) {
+      sendJson(response, 400, { error: 'Corps JSON invalide.' });
+      return true;
+    }
+    if (body.services !== undefined && !Array.isArray(body.services)) {
+      sendJson(response, 422, { error: 'services doit être un tableau.' });
+      return true;
+    }
+    if (body.doctors !== undefined && !Array.isArray(body.doctors)) {
+      sendJson(response, 422, { error: 'doctors doit être un tableau.' });
+      return true;
+    }
+    if (body.timeSlots !== undefined && !Array.isArray(body.timeSlots)) {
+      sendJson(response, 422, { error: 'timeSlots doit être un tableau.' });
+      return true;
+    }
+    const current = getClinicConfig();
+    const next = {
+      clinic: Object.assign({}, current.clinic, body.clinic || {}),
+      hours: Object.assign({}, current.hours, body.hours || {}),
+      services: body.services !== undefined ? body.services.map(sanitize).filter(Boolean) : current.services,
+      doctors: body.doctors !== undefined ? body.doctors.map(sanitize).filter(Boolean) : current.doctors,
+      timeSlots: body.timeSlots !== undefined ? body.timeSlots.map(sanitize).filter(Boolean) : current.timeSlots
+    };
+    saveClinicConfig(next);
+    sendJson(response, 200, { saved: true, config: next });
+    return true;
+  }
+
+  if (request.method === 'GET' && pathname === '/api/admin/stats') {
+    if (!requireAdminAuth(request, response)) return true;
+    const all = readAppointments();
+    const thisMonth = new Date().toISOString().slice(0, 7);
+    const byStatus = { pending: 0, confirmed: 0, completed: 0, cancelled: 0 };
+    const byDoctor = {};
+    const byService = {};
+    let thisMonthCount = 0;
+    for (const a of all) {
+      if (byStatus[a.status] !== undefined) byStatus[a.status]++;
+      byDoctor[a.doctor] = (byDoctor[a.doctor] || 0) + 1;
+      byService[a.service] = (byService[a.service] || 0) + 1;
+      if (a.date && a.date.startsWith(thisMonth)) thisMonthCount++;
+    }
+    sendJson(response, 200, { total: all.length, thisMonth: thisMonthCount, byStatus, byDoctor, byService });
+    return true;
+  }
+
+  if (request.method === 'GET' && pathname === '/api/admin/export') {
+    if (!requireAdminAuth(request, response)) return true;
+    const appointments = sortAppointments(filterAppointments(readAppointments(), requestUrl.searchParams));
+    const csv = appointmentsToCsv(appointments);
+    const filename = 'rendez-vous-' + new Date().toISOString().slice(0, 10) + '.csv';
+    response.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="' + filename + '"',
+      'Cache-Control': 'no-store',
+      ...getSecurityHeaders()
+    });
+    response.end(csv);
+    return true;
+  }
+
+  if (request.method === 'POST' && pathname === '/api/admin/backup') {
+    if (!requireAdminAuth(request, response)) return true;
+    try {
+      if (!fs.existsSync(BACKUPS_DIR)) fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+      const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const backupPath = path.join(BACKUPS_DIR, 'appointments-' + timestamp + '.db');
+      fs.copyFileSync(APPOINTMENTS_DB_FILE, backupPath);
+      const stat = fs.statSync(backupPath);
+      sendJson(response, 200, { backedUp: true, file: path.basename(backupPath), sizeKo: Math.round(stat.size / 1024) });
+    } catch (error) {
+      sendJson(response, 500, { error: 'Sauvegarde échouée: ' + error.message });
+    }
+    return true;
+  }
+
+  if (request.method === 'GET' && pathname === '/api/admin/logs') {
+    if (!requireAdminAuth(request, response)) return true;
+    const limit = Math.min(200, Math.max(1, Number(requestUrl.searchParams.get('limit') || 50)));
+    const logType = sanitize(requestUrl.searchParams.get('file') || 'notifications');
+    const logFile = logType === 'submissions' ? FORM_SUBMISSIONS_LOG : NOTIFICATIONS_LOG;
+    try {
+      let lines = [];
+      if (fs.existsSync(logFile)) {
+        const raw = fs.readFileSync(logFile, 'utf8');
+        lines = raw.split('\n').filter(Boolean);
+      }
+      const slice = lines.slice(-limit).reverse();
+      const entries = slice.map((line) => { try { return JSON.parse(line); } catch (e) { return { raw: line }; } });
+      sendJson(response, 200, { entries, total: lines.length, shown: entries.length });
+    } catch (error) {
+      sendJson(response, 500, { error: 'Lecture du journal impossible.' });
+    }
+    return true;
+  }
+
   return false;
 }
 
@@ -1595,9 +1922,29 @@ function serveStaticFile(requestUrl, response) {
     const extension = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[extension] || 'application/octet-stream';
 
+    if (extension === '.html') {
+      fs.readFile(filePath, 'utf8', (readError, content) => {
+        if (readError) {
+          response.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+          response.end('Erreur de lecture.');
+          return;
+        }
+        const injected = Buffer.from(injectTemplateVars(content), 'utf8');
+        response.writeHead(200, {
+          'Content-Type': contentType,
+          'Cache-Control': 'no-store',
+          'Content-Length': injected.length,
+          ...getSecurityHeaders()
+        });
+        response.end(injected);
+      });
+      return;
+    }
+
     response.writeHead(200, {
       'Content-Type': contentType,
-      'Cache-Control': extension === '.html' ? 'no-store' : 'public, max-age=3600'
+      'Cache-Control': 'public, max-age=3600',
+      ...getSecurityHeaders()
     });
 
     fs.createReadStream(filePath).pipe(response);
@@ -1610,6 +1957,12 @@ function createAppServer() {
 
     try {
       if (requestUrl.pathname.startsWith('/api/')) {
+        const isLogin = requestUrl.pathname === '/api/admin/login';
+        const max = isLogin ? RATE_LIMIT_LOGIN_MAX : RATE_LIMIT_MAX;
+        if (isRateLimited(request, max)) {
+          sendJson(response, 429, { error: 'Trop de requêtes. Veuillez patienter une minute.' });
+          return;
+        }
         const handled = await handleApi(request, response, requestUrl);
 
         if (!handled) {

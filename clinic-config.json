@@ -1,0 +1,69 @@
+{
+  "clinic": {
+    "name": "Clinique Médicale Mamou SARL",
+    "tagline": "Votre santé, notre priorité",
+    "phone": "+226 57 57 19 86",
+    "phoneAlt": "+226 65 40 46 28",
+    "email": "contact@cliniquemamou.bf",
+    "whatsapp": "+226 57 57 19 86",
+    "address": "Koudougou, Parcelle 20, Lot 35, Section BX secteur 10",
+    "city": "Koudougou",
+    "country": "Burkina Faso",
+    "capitalSocial": "1.000.000 FCFA",
+    "socialFacebook": "#",
+    "socialTwitter": "#",
+    "socialLinkedin": "#"
+  },
+  "hours": {
+    "Lundi": "07:00 - 20:00",
+    "Mardi": "07:00 - 20:00",
+    "Mercredi": "07:00 - 20:00",
+    "Jeudi": "07:00 - 20:00",
+    "Vendredi": "07:00 - 18:00",
+    "Samedi": "07:00 - 18:00",
+    "Dimanche": "08:00 - 14:00"
+  },
+  "services": [
+    "Consultations médicales générales et spécialisées",
+    "Soins infirmiers",
+    "Maternité",
+    "Hospitalisation",
+    "Imagerie médicale",
+    "Laboratoire d'analyses biomédicales",
+    "Urgences médicales",
+    "Vaccination"
+  ],
+  "doctors": [
+    "Dr KOALA Pegdewendé Arsène (Gérant)",
+    "Dr TRAORE Karim (Gérant adjoint)",
+    "Autre / Non spécifié"
+  ],
+  "timeSlots": [
+    "07:00",
+    "07:30",
+    "08:00",
+    "08:30",
+    "09:00",
+    "09:30",
+    "10:00",
+    "10:30",
+    "11:00",
+    "11:30",
+    "12:00",
+    "12:30",
+    "13:00",
+    "13:30",
+    "14:00",
+    "14:30",
+    "15:00",
+    "15:30",
+    "16:00",
+    "16:30",
+    "17:00",
+    "17:30",
+    "18:00",
+    "18:30",
+    "19:00",
+    "19:30"
+  ]
+}
