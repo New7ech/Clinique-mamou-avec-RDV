@@ -71,7 +71,6 @@ const LEGACY_APPOINTMENTS_FILE = path.join(DATA_DIR, 'appointments.json');
 const APPOINTMENTS_DB_FILE = getConfigValue('APPOINTMENTS_DB_PATH', path.join(DATA_DIR, 'appointments.db'));
 const NOTIFICATIONS_LOG = getConfigValue('NOTIFICATIONS_LOG_PATH', path.join(DATA_DIR, 'notifications.log'));
 const FORM_SUBMISSIONS_LOG = getConfigValue('FORM_SUBMISSIONS_LOG_PATH', path.join(DATA_DIR, 'form-submissions.log'));
-const LAST_APPOINTMENT_ID = { value: null };
 const ADMIN_PASSWORD = getConfigValue('ADMIN_PASSWORD', 'change-me');
 const SUPER_ADMIN_PASSWORD = getConfigValue('SUPER_ADMIN_PASSWORD', '');
 const ADMIN_SESSION_COOKIE = 'clinique_mamou_admin_session';
@@ -97,6 +96,15 @@ const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX = 60;
 const RATE_LIMIT_LOGIN_MAX = 5;
 const _rateLimits = new Map();
+// Ne faire confiance a X-Forwarded-For que derriere un proxy connu (nginx, etc.).
+const TRUST_PROXY = ['1', 'true', 'yes', 'on'].includes(getConfigValue('TRUST_PROXY').toLowerCase());
+// Nombre de jours a l'avance pendant lesquels un patient peut reserver.
+const DEFAULT_BOOKING_WINDOW_DAYS = 90;
+// Duree d'un creneau en minutes (sert a verifier les horaires d'ouverture).
+const SLOT_DURATION_MINUTES = 30;
+// Dossiers et fichiers publics: tout le reste (data/, .git, server.js, .md...) n'est jamais servi.
+const PUBLIC_DIRECTORIES = ['css', 'js', 'images', 'mamouimage', 'plugins'];
+const PUBLIC_ROOT_EXTENSIONS = ['.html', '.ico', '.png', '.jpg', '.jpeg', '.svg', '.webp'];
 
 const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
@@ -164,7 +172,8 @@ function ensureDataStore() {
         '  patientPhone TEXT NOT NULL,',
         '  patientEmail TEXT NOT NULL DEFAULT \'\',',
         '  notes TEXT NOT NULL DEFAULT \'\',',
-        '  source TEXT NOT NULL DEFAULT \'web\'',
+        '  source TEXT NOT NULL DEFAULT \'web\',',
+        '  accessToken TEXT NOT NULL DEFAULT \'\'',
         ');',
         'CREATE INDEX IF NOT EXISTS idx_appointments_schedule ON appointments(doctor, date, time);',
         'CREATE INDEX IF NOT EXISTS idx_appointments_status ON appointments(status);'
@@ -179,28 +188,20 @@ function ensureDataStore() {
       insert: APPOINTMENTS_DB.prepare(
         [
           'INSERT OR REPLACE INTO appointments (',
-          '  id, status, createdAt, updatedAt, adminNote, service, doctor, date, time, patientName, patientPhone, patientEmail, notes, source',
-          ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          '  id, status, createdAt, updatedAt, adminNote, service, doctor, date, time, patientName, patientPhone, patientEmail, notes, source, accessToken',
+          ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         ].join('\n')
       ),
       selectAll: APPOINTMENTS_DB.prepare(
         [
-          'SELECT id, status, createdAt, updatedAt, adminNote, service, doctor, date, time, patientName, patientPhone, patientEmail, notes, source',
+          'SELECT id, status, createdAt, updatedAt, adminNote, service, doctor, date, time, patientName, patientPhone, patientEmail, notes, source, accessToken',
           'FROM appointments',
           'ORDER BY date ASC, time ASC, createdAt DESC'
         ].join('\n')
-      ),
-      selectLatestId: APPOINTMENTS_DB.prepare(
-        'SELECT id FROM appointments ORDER BY createdAt DESC LIMIT 1'
       )
     };
 
     migrateLegacyAppointments();
-
-    const latestAppointment = APPOINTMENTS_DB_STATEMENTS.selectLatestId.get();
-    if (latestAppointment && latestAppointment.id) {
-      LAST_APPOINTMENT_ID.value = latestAppointment.id;
-    }
   }
 }
 
@@ -224,6 +225,10 @@ function ensureAppointmentSchema() {
   if (!names.has('patientEmail')) {
     APPOINTMENTS_DB.exec("ALTER TABLE appointments ADD COLUMN patientEmail TEXT NOT NULL DEFAULT ''");
   }
+
+  if (!names.has('accessToken')) {
+    APPOINTMENTS_DB.exec("ALTER TABLE appointments ADD COLUMN accessToken TEXT NOT NULL DEFAULT ''");
+  }
 }
 
 // Normalise chaque enregistrement lu depuis le stockage pour garder
@@ -243,7 +248,8 @@ function normalizeStoredAppointment(appointment) {
     patientPhone: sanitize(appointment.patientPhone),
     patientEmail: sanitize(appointment.patientEmail),
     notes: sanitize(appointment.notes),
-    source: sanitize(appointment.source) || 'web'
+    source: sanitize(appointment.source) || 'web',
+    accessToken: sanitize(appointment.accessToken)
   };
 }
 
@@ -264,7 +270,8 @@ function getAppointmentStatementValues(appointment) {
     normalized.patientPhone,
     normalized.patientEmail,
     normalized.notes,
-    normalized.source
+    normalized.source,
+    normalized.accessToken
   ];
 }
 
@@ -339,13 +346,29 @@ function getSecurityHeaders() {
 }
 
 function getClientIp(request) {
-  const fwd = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return fwd || String((request.socket && request.socket.remoteAddress) || 'unknown');
+  if (TRUST_PROXY) {
+    const fwd = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (fwd) {
+      return fwd;
+    }
+  }
+
+  return String((request.socket && request.socket.remoteAddress) || 'unknown');
 }
 
-function isRateLimited(request, max) {
-  const key = getClientIp(request);
+// Un compteur par adresse et par usage: les tentatives de connexion admin
+// ont leur propre compteur et ne sont plus bloquees par la navigation normale.
+function isRateLimited(request, max, bucket = 'api') {
+  const key = bucket + '|' + getClientIp(request);
   const now = Date.now();
+  if (_rateLimits.size > 5000) {
+    for (const [storedKey, storedEntry] of _rateLimits) {
+      if (storedEntry.resetAt <= now) {
+        _rateLimits.delete(storedKey);
+      }
+    }
+  }
+
   const entry = _rateLimits.get(key);
   if (!entry || entry.resetAt <= now) {
     _rateLimits.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
@@ -495,13 +518,124 @@ function appointmentsToCsv(appointments) {
   return '﻿' + [headers.map(csvVal).join(','), ...rows].join('\r\n');
 }
 
+// Le Burkina Faso vit en UTC+0 toute l'annee (Africa/Ouagadougou): les dates et heures
+// des rendez-vous sont donc interpretees en UTC, quel que soit le fuseau du serveur.
+function isValidDateString(dateValue) {
+  const value = sanitize(dateValue);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
 function toDate(dateValue, timeValue = '00:00') {
-  if (!dateValue) {
+  if (!isValidDateString(dateValue)) {
     return null;
   }
 
-  const date = new Date(`${dateValue}T${timeValue}`);
+  const time = isValidTime(timeValue) ? sanitize(timeValue) : '00:00';
+  const date = new Date(`${sanitize(dateValue)}T${time}:00Z`);
   return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function getClinicToday() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function addDaysToDateString(dateValue, days) {
+  const date = new Date(`${dateValue}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+function timeToMinutes(value) {
+  const match = /^(\d{1,2})[:hH](\d{2})?$/.exec(sanitize(value));
+  if (!match) {
+    return null;
+  }
+
+  const hours = Number(match[1]);
+  const minutes = Number(match[2] || 0);
+  if (hours > 24 || minutes > 59) {
+    return null;
+  }
+
+  return hours * 60 + minutes;
+}
+
+function stripAccents(value) {
+  return sanitize(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+}
+
+// Lit une plage horaire du type "07:00 - 20:00" (ou "7h - 20h").
+// Renvoie null si le jour est ferme ou si la plage est illisible.
+function parseHoursRange(value) {
+  const text = sanitize(value);
+  if (!text || /ferm/i.test(stripAccents(text))) {
+    return null;
+  }
+
+  const times = text.match(/\d{1,2}\s*[:hH]\s*(?:\d{2})?/g) || [];
+  if (times.length < 2) {
+    return null;
+  }
+
+  const open = timeToMinutes(times[0].replace(/\s+/g, ''));
+  const close = timeToMinutes(times[1].replace(/\s+/g, ''));
+  if (open === null || close === null || close <= open) {
+    return null;
+  }
+
+  return { open, close };
+}
+
+const WEEKDAY_NAMES = ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'];
+
+function getDayHours(config, dateValue) {
+  const date = toDate(dateValue);
+  if (!date) {
+    return { dayName: '', label: '', range: null };
+  }
+
+  const dayName = WEEKDAY_NAMES[date.getUTCDay()];
+  const hours = (config && config.hours) || {};
+  const key = Object.keys(hours).find((name) => stripAccents(name) === dayName);
+  const label = key ? sanitize(hours[key]) : '';
+
+  return { dayName, label, range: parseHoursRange(label) };
+}
+
+function getBookingWindowDays(config) {
+  const value = Number(config && config.bookingWindowDays);
+  return Number.isFinite(value) && value >= 1 ? Math.floor(value) : DEFAULT_BOOKING_WINDOW_DAYS;
+}
+
+function getConfiguredTimeSlots(config) {
+  const slots = Array.isArray(config && config.timeSlots) ? config.timeSlots : [];
+  return Array.from(new Set(slots.map(sanitize).filter(isValidTime))).sort();
+}
+
+// "Autre / Non spécifié": la demande n'est pas encore attribuee a un medecin,
+// elle ne doit donc pas bloquer le creneau des autres patients.
+function isUnassignedDoctor(doctor) {
+  const value = stripAccents(doctor);
+  return !value || value.startsWith('autre') || value.includes('non specifie');
+}
+
+function isSlotWithinOpeningHours(config, dateValue, timeValue) {
+  const { range } = getDayHours(config, dateValue);
+  const start = timeToMinutes(timeValue);
+  if (!range || start === null) {
+    return false;
+  }
+
+  return start >= range.open && start + SLOT_DURATION_MINUTES <= range.close;
+}
+
+function countPhoneDigits(value) {
+  return sanitize(value).replace(/[^\d]/g, '').length;
 }
 
 function isPastSlot(dateValue, timeValue) {
@@ -583,6 +717,124 @@ function validateAppointmentPayload(payload) {
   }
 
   return errors;
+}
+
+// Regles de reservation publiques: listes de la clinique, horaires d'ouverture,
+// creneaux proposes et delai maximum de reservation.
+function validateBookingRules(payload, config) {
+  const errors = [];
+  const services = Array.isArray(config.services) ? config.services.map(sanitize) : [];
+  const doctors = Array.isArray(config.doctors) ? config.doctors.map(sanitize) : [];
+
+  if (services.length && !services.includes(payload.service)) {
+    errors.push('Ce service n est pas propose par la clinique.');
+  }
+
+  if (doctors.length && !doctors.includes(payload.doctor)) {
+    errors.push('Ce medecin n est pas dans la liste de la clinique.');
+  }
+
+  const digits = countPhoneDigits(payload.patientPhone);
+  if (digits < 8 || digits > 15) {
+    errors.push('Le numero de telephone doit contenir au moins 8 chiffres.');
+  }
+
+  if (payload.patientName.length > 120) {
+    errors.push('Le nom est trop long (120 caracteres maximum).');
+  }
+
+  if (payload.patientEmail.length > 160) {
+    errors.push('L adresse email est trop longue.');
+  }
+
+  if (payload.notes.length > 1000) {
+    errors.push('Le message est trop long (1000 caracteres maximum).');
+  }
+
+  const lastBookableDate = addDaysToDateString(getClinicToday(), getBookingWindowDays(config));
+  if (payload.date > lastBookableDate) {
+    errors.push(`Les rendez-vous se prennent au plus ${getBookingWindowDays(config)} jours a l avance.`);
+  }
+
+  const slots = getConfiguredTimeSlots(config);
+  if (slots.length && !slots.includes(payload.time)) {
+    errors.push('Merci de choisir un des creneaux proposes.');
+  } else if (!isSlotWithinOpeningHours(config, payload.date, payload.time)) {
+    const { label } = getDayHours(config, payload.date);
+    errors.push(
+      label && parseHoursRange(label)
+        ? `La clinique recoit sur rendez-vous de ${label} ce jour-la. Merci de choisir un autre horaire.`
+        : 'La clinique ne prend pas de rendez-vous ce jour-la. Merci de choisir une autre date.'
+    );
+  }
+
+  return errors;
+}
+
+// Calcule les creneaux d'une journee pour le formulaire public.
+// Aucune information patient n'est renvoyee: seulement libre / pris / passe / ferme.
+function buildAvailability(config, appointments, dateValue, doctor) {
+  const today = getClinicToday();
+  const windowDays = getBookingWindowDays(config);
+  const lastBookableDate = addDaysToDateString(today, windowDays);
+  const { label, range } = getDayHours(config, dateValue);
+  const checkDoctor = doctor && !isUnassignedDoctor(doctor);
+  const outOfWindow = dateValue < today || dateValue > lastBookableDate;
+
+  const slots = getConfiguredTimeSlots(config).map((time) => {
+    let reason = '';
+
+    if (outOfWindow) {
+      reason = 'out_of_window';
+    } else if (!isSlotWithinOpeningHours(config, dateValue, time)) {
+      reason = 'closed';
+    } else if (isPastSlot(dateValue, time)) {
+      reason = 'past';
+    } else if (checkDoctor && isDuplicateSlot(appointments, { doctor, date: dateValue, time })) {
+      reason = 'taken';
+    }
+
+    return { time, available: !reason, reason };
+  });
+
+  return {
+    date: dateValue,
+    doctor: doctor || '',
+    open: Boolean(range) && !outOfWindow,
+    hours: label,
+    minDate: today,
+    maxDate: lastBookableDate,
+    slots
+  };
+}
+
+// Vue publique d'un rendez-vous (page de confirmation du patient):
+// ni note interne, ni jeton d'acces.
+function toPublicAppointment(appointment) {
+  return {
+    id: appointment.id,
+    status: appointment.status,
+    service: appointment.service,
+    doctor: appointment.doctor,
+    date: appointment.date,
+    time: appointment.time,
+    patientName: appointment.patientName,
+    patientPhone: appointment.patientPhone,
+    patientEmail: appointment.patientEmail,
+    notes: appointment.notes,
+    createdAt: appointment.createdAt,
+    updatedAt: appointment.updatedAt
+  };
+}
+
+function isValidAccessToken(appointment, token) {
+  const expected = sanitize(appointment && appointment.accessToken);
+  const provided = sanitize(token);
+  if (!expected || !provided || expected.length !== provided.length) {
+    return false;
+  }
+
+  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(provided));
 }
 
 function generateEntityId(prefix) {
@@ -723,12 +975,16 @@ function sortAppointments(appointments) {
 }
 
 function isDuplicateSlot(appointments, nextAppointment, ignoredId = '') {
+  if (isUnassignedDoctor(nextAppointment.doctor)) {
+    return false;
+  }
+
   return appointments.some((appointment) => {
     if (appointment.id === ignoredId) {
       return false;
     }
 
-    if (appointment.status === 'cancelled') {
+    if (appointment.status === 'cancelled' || appointment.status === 'completed') {
       return false;
     }
 
@@ -738,6 +994,17 @@ function isDuplicateSlot(appointments, nextAppointment, ignoredId = '') {
       appointment.time === nextAppointment.time
     );
   });
+}
+
+// Evite qu'un meme patient envoie deux fois la meme demande (double clic, retour arriere...).
+function isSamePatientDuplicate(appointments, nextAppointment) {
+  const phone = sanitize(nextAppointment.patientPhone).replace(/[^\d]/g, '');
+  return appointments.some((appointment) =>
+    appointment.status !== 'cancelled' &&
+    appointment.date === nextAppointment.date &&
+    appointment.time === nextAppointment.time &&
+    sanitize(appointment.patientPhone).replace(/[^\d]/g, '') === phone
+  );
 }
 
 function sendJson(response, statusCode, payload) {
@@ -957,12 +1224,16 @@ function formatAppointmentDateTime(dateValue, timeValue) {
   return `${formattedDate} a ${sanitize(timeValue)}`;
 }
 
+function buildConfirmationPath(appointment) {
+  return `/confirmation.html?appointment=${encodeURIComponent(appointment.id)}&token=${encodeURIComponent(appointment.accessToken || '')}`;
+}
+
 function buildAppointmentLink(appointment) {
-  if (!PUBLIC_BASE_URL) {
+  if (!PUBLIC_BASE_URL || !appointment.accessToken) {
     return '';
   }
 
-  return `${PUBLIC_BASE_URL.replace(/\/+$/, '')}/confirmation.html?appointment=${encodeURIComponent(appointment.id)}`;
+  return `${PUBLIC_BASE_URL.replace(/\/+$/, '')}${buildConfirmationPath(appointment)}`;
 }
 
 function getNotificationHeadline(eventName) {
@@ -1444,12 +1715,13 @@ function getAppointmentById(appointments, appointmentId) {
 
 function createAppointmentRecord(payload) {
   return {
+    ...payload,
     id: generateAppointmentId(),
     status: 'pending',
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     adminNote: '',
-    ...payload
+    accessToken: crypto.randomBytes(18).toString('base64url')
   };
 }
 
@@ -1465,7 +1737,11 @@ async function handleCreateAppointment(request, response) {
   }
 
   const payload = normalizeAppointmentPayload(body);
-  const errors = validateAppointmentPayload(payload);
+  let errors = validateAppointmentPayload(payload);
+
+  if (!errors.length) {
+    errors = validateBookingRules(payload, getClinicConfig());
+  }
 
   if (errors.length) {
     sendJson(response, 422, { error: errors[0], details: errors });
@@ -1473,6 +1749,13 @@ async function handleCreateAppointment(request, response) {
   }
 
   const appointments = readAppointments();
+
+  if (isSamePatientDuplicate(appointments, payload)) {
+    sendJson(response, 409, {
+      error: 'Vous avez deja une demande de rendez-vous a ce creneau. Inutile de la renvoyer.'
+    });
+    return;
+  }
 
   if (isDuplicateSlot(appointments, payload)) {
     sendJson(response, 409, {
@@ -1484,11 +1767,14 @@ async function handleCreateAppointment(request, response) {
   const appointment = createAppointmentRecord(payload);
   appointments.push(appointment);
   writeAppointments(sortAppointments(appointments));
-  LAST_APPOINTMENT_ID.value = appointment.id;
 
   await dispatchNotifications('appointment.created', appointment);
 
-  sendJson(response, 201, { appointment });
+  sendJson(response, 201, {
+    appointment: toPublicAppointment(appointment),
+    accessToken: appointment.accessToken,
+    confirmationUrl: buildConfirmationPath(appointment)
+  });
 }
 
 // Mise a jour admin d'un rendez-vous existant.
@@ -1545,12 +1831,22 @@ async function handleUpdateAppointment(request, response, appointmentId) {
     return;
   }
 
-  if (nextAppointment.status !== 'cancelled' && isPastSlot(nextAppointment.date, nextAppointment.time)) {
+  // Un rendez-vous passe doit pouvoir etre marque "termine" ou annote.
+  // On ne controle le creneau que s'il change (ou si le dossier est rouvert).
+  const slotChanged =
+    nextAppointment.date !== currentAppointment.date ||
+    nextAppointment.time !== currentAppointment.time ||
+    nextAppointment.doctor !== currentAppointment.doctor ||
+    (['cancelled', 'completed'].includes(currentAppointment.status) &&
+      ['pending', 'confirmed'].includes(nextAppointment.status));
+  const isActive = ['pending', 'confirmed'].includes(nextAppointment.status);
+
+  if (isActive && slotChanged && isPastSlot(nextAppointment.date, nextAppointment.time)) {
     sendJson(response, 422, { error: 'Le creneau choisi est deja passe.' });
     return;
   }
 
-  if (nextAppointment.status !== 'cancelled' && isDuplicateSlot(appointments, nextAppointment, currentAppointment.id)) {
+  if (isActive && slotChanged && isDuplicateSlot(appointments, nextAppointment, currentAppointment.id)) {
     sendJson(response, 409, {
       error: 'Ce nouveau creneau est deja reserve pour ce medecin.'
     });
@@ -1626,14 +1922,40 @@ async function handleApi(request, response, requestUrl) {
   if (request.method === 'GET' && pathname === '/api/health') {
     sendJson(response, 200, {
       status: 'ok',
-      now: new Date().toISOString(),
-      lastAppointmentId: LAST_APPOINTMENT_ID.value
+      now: new Date().toISOString()
     });
     return true;
   }
 
   if (request.method === 'GET' && pathname === '/api/config') {
-    sendJson(response, 200, { config: getClinicConfig() });
+    const config = getClinicConfig();
+    sendJson(response, 200, {
+      config: {
+        ...config,
+        bookingWindowDays: getBookingWindowDays(config),
+        today: getClinicToday()
+      }
+    });
+    return true;
+  }
+
+  if (request.method === 'GET' && pathname === '/api/availability') {
+    const dateValue = sanitize(requestUrl.searchParams.get('date'));
+    const doctor = sanitize(requestUrl.searchParams.get('doctor'));
+
+    if (!isValidDateString(dateValue)) {
+      sendJson(response, 422, { error: 'Date invalide (format attendu AAAA-MM-JJ).' });
+      return true;
+    }
+
+    const config = getClinicConfig();
+    const doctors = Array.isArray(config.doctors) ? config.doctors.map(sanitize) : [];
+    if (doctor && doctors.length && !doctors.includes(doctor)) {
+      sendJson(response, 422, { error: 'Ce medecin n est pas dans la liste de la clinique.' });
+      return true;
+    }
+
+    sendJson(response, 200, buildAvailability(config, readAppointments(), dateValue, doctor));
     return true;
   }
 
@@ -1761,12 +2083,13 @@ async function handleApi(request, response, requestUrl) {
     if (request.method === 'GET') {
       const appointment = getAppointmentById(readAppointments(), appointmentId);
 
-      if (!appointment) {
+      // Meme reponse si le numero ou le jeton est faux: on ne revele pas qu'un rendez-vous existe.
+      if (!appointment || !isValidAccessToken(appointment, requestUrl.searchParams.get('token'))) {
         sendJson(response, 404, { error: 'Rendez-vous introuvable.' });
         return true;
       }
 
-      sendJson(response, 200, { appointment });
+      sendJson(response, 200, { appointment: toPublicAppointment(appointment) });
       return true;
     }
   }
@@ -1802,7 +2125,10 @@ async function handleApi(request, response, requestUrl) {
       hours: Object.assign({}, current.hours, body.hours || {}),
       services: body.services !== undefined ? body.services.map(sanitize).filter(Boolean) : current.services,
       doctors: body.doctors !== undefined ? body.doctors.map(sanitize).filter(Boolean) : current.doctors,
-      timeSlots: body.timeSlots !== undefined ? body.timeSlots.map(sanitize).filter(Boolean) : current.timeSlots
+      timeSlots: body.timeSlots !== undefined ? body.timeSlots.map(sanitize).filter(isValidTime) : current.timeSlots,
+      bookingWindowDays: body.bookingWindowDays !== undefined
+        ? Math.min(365, Math.max(1, Math.floor(Number(body.bookingWindowDays)) || DEFAULT_BOOKING_WINDOW_DAYS))
+        : getBookingWindowDays(current)
     };
     saveClinicConfig(next);
     sendJson(response, 200, { saved: true, config: next });
@@ -1895,11 +2221,28 @@ function safeStaticPath(requestPathname) {
   const normalized = path.normalize(relativePath).replace(/^(\.\.[/\\])+/, '');
   const absolutePath = path.join(ROOT_DIR, normalized);
 
-  if (!absolutePath.startsWith(ROOT_DIR)) {
+  if (absolutePath !== ROOT_DIR && !absolutePath.startsWith(ROOT_DIR + path.sep)) {
     return null;
   }
 
   return absolutePath;
+}
+
+// Seuls les fichiers du site sont publics. La base des patients (data/), le code serveur,
+// les documents internes (.md), la configuration et le dossier .git ne sont jamais servis.
+function isPublicStaticPath(absolutePath) {
+  const relative = path.relative(ROOT_DIR, absolutePath);
+  const segments = relative.split(path.sep).filter(Boolean);
+
+  if (!segments.length || segments.some((segment) => segment.startsWith('.'))) {
+    return false;
+  }
+
+  if (segments.length === 1) {
+    return PUBLIC_ROOT_EXTENSIONS.includes(path.extname(segments[0]).toLowerCase());
+  }
+
+  return PUBLIC_DIRECTORIES.includes(segments[0]);
 }
 
 // Sert les pages HTML, JS, CSS et images depuis le dossier du projet.
@@ -1909,6 +2252,12 @@ function serveStaticFile(requestUrl, response) {
   if (!filePath) {
     response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
     response.end('Chemin invalide.');
+    return;
+  }
+
+  if (!isPublicStaticPath(filePath)) {
+    response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', ...getSecurityHeaders() });
+    response.end('Fichier introuvable.');
     return;
   }
 
@@ -1957,9 +2306,9 @@ function createAppServer() {
 
     try {
       if (requestUrl.pathname.startsWith('/api/')) {
-        const isLogin = requestUrl.pathname === '/api/admin/login';
+        const isLogin = requestUrl.pathname === '/api/admin/login' && request.method === 'POST';
         const max = isLogin ? RATE_LIMIT_LOGIN_MAX : RATE_LIMIT_MAX;
-        if (isRateLimited(request, max)) {
+        if (isRateLimited(request, max, isLogin ? 'login' : 'api')) {
           sendJson(response, 429, { error: 'Trop de requêtes. Veuillez patienter une minute.' });
           return;
         }

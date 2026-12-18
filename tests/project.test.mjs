@@ -84,6 +84,50 @@ function getCookie(response) {
   return header.split(';')[0];
 }
 
+const DOCTOR_A = 'Dr KOALA Pegdewendé Arsène (Gérant)';
+const DOCTOR_B = 'Dr TRAORE Karim (Gérant adjoint)';
+const DOCTOR_ANY = 'Autre / Non spécifié';
+const SERVICE = 'Consultations médicales générales et spécialisées';
+
+// Date (UTC, comme au Burkina) a N jours d'aujourd'hui, ajustee au jour de semaine voulu (0 = dimanche).
+function futureDate(minDays, weekday = null) {
+  const date = new Date();
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCDate(date.getUTCDate() + minDays);
+  if (weekday !== null) {
+    while (date.getUTCDay() !== weekday) {
+      date.setUTCDate(date.getUTCDate() + 1);
+    }
+  }
+  return date.toISOString().slice(0, 10);
+}
+
+function jsonPost(pathname, body, extraHeaders = {}) {
+  return request(pathname, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...extraHeaders
+    },
+    body: JSON.stringify(body)
+  });
+}
+
+function appointmentBody(overrides = {}) {
+  return {
+    service: SERVICE,
+    doctor: DOCTOR_A,
+    date: futureDate(7, 1),
+    time: '10:30',
+    patientName: 'Patient Fictif',
+    patientPhone: '+226 70 00 00 00',
+    patientEmail: 'patient@example.com',
+    notes: 'Test automatique (donnees fictives)',
+    source: 'test',
+    ...overrides
+  };
+}
+
 function readJsonLines(filePath) {
   if (!fs.existsSync(filePath)) {
     return [];
@@ -166,17 +210,7 @@ test('les parcours rendez-vous et admin fonctionnent bout en bout', async () => 
     headers: {
       'Content-Type': 'application/json; charset=utf-8'
     },
-    body: JSON.stringify({
-      service: 'Consultations médicales générales et spécialisées',
-      doctor: 'Dr Test',
-      date: '2030-12-01',
-      time: '25:61',
-      patientName: 'Patient Test',
-      patientPhone: '+22670000000',
-      patientEmail: 'patient@example.com',
-      notes: 'Créneau invalide',
-      source: 'test'
-    })
+    body: JSON.stringify(appointmentBody({ time: '25:61', notes: 'Créneau invalide' }))
   });
 
   assert.equal(invalidAppointment.response.status, 422);
@@ -186,47 +220,45 @@ test('les parcours rendez-vous et admin fonctionnent bout en bout', async () => 
     headers: {
       'Content-Type': 'application/json; charset=utf-8'
     },
-    body: JSON.stringify({
-      service: 'Consultations médicales générales et spécialisées',
-      doctor: 'Dr Test',
-      date: '2030-12-01',
-      time: '10:30',
-      patientName: 'Patient Test',
-      patientPhone: '+22670000000',
-      patientEmail: 'patient@example.com',
-      notes: 'Test automatique',
-      source: 'test'
-    })
+    body: JSON.stringify(appointmentBody({ patientName: 'Patient Test' }))
   });
 
   assert.equal(create.response.status, 201);
   assert.match(create.payload.appointment.id, /^RDV-/);
+  assert.ok(create.payload.accessToken, 'un code d acces doit etre renvoye au patient');
+  assert.equal(create.payload.appointment.accessToken, undefined);
+  assert.match(create.payload.confirmationUrl, /confirmation\.html\?appointment=.+&token=.+/);
 
   const appointmentId = create.payload.appointment.id;
+  const accessToken = create.payload.accessToken;
+  const bookedDate = create.payload.appointment.date;
 
   const duplicate = await request('/api/appointments', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json; charset=utf-8'
     },
-    body: JSON.stringify({
-      service: 'Consultations médicales générales et spécialisées',
-      doctor: 'Dr Test',
-      date: '2030-12-01',
-      time: '10:30',
+    body: JSON.stringify(appointmentBody({
       patientName: 'Autre Patient',
       patientPhone: '+22671111111',
       patientEmail: 'autre@example.com',
-      notes: 'Doublon',
-      source: 'test'
-    })
+      notes: 'Doublon'
+    }))
   });
 
   assert.equal(duplicate.response.status, 409);
 
-  const fetched = await request(`/api/appointments/${encodeURIComponent(appointmentId)}`);
+  const withoutToken = await request(`/api/appointments/${encodeURIComponent(appointmentId)}`);
+  assert.equal(withoutToken.response.status, 404, 'sans code, le rendez-vous ne doit pas etre lisible');
+
+  const wrongToken = await request(`/api/appointments/${encodeURIComponent(appointmentId)}?token=faux`);
+  assert.equal(wrongToken.response.status, 404);
+
+  const fetched = await request(`/api/appointments/${encodeURIComponent(appointmentId)}?token=${encodeURIComponent(accessToken)}`);
   assert.equal(fetched.response.status, 200);
   assert.equal(fetched.payload.appointment.patientName, 'Patient Test');
+  assert.equal(fetched.payload.appointment.adminNote, undefined);
+  assert.equal(fetched.payload.appointment.accessToken, undefined);
 
   const sessionBefore = await request('/api/admin/session');
   assert.equal(sessionBefore.payload.authenticated, false);
@@ -267,7 +299,7 @@ test('les parcours rendez-vous et admin fonctionnent bout en bout', async () => 
     body: JSON.stringify({
       status: 'confirmed',
       adminNote: 'Valide',
-      date: '2030-12-01',
+      date: bookedDate,
       time: '11:00'
     })
   });
@@ -283,7 +315,7 @@ test('les parcours rendez-vous et admin fonctionnent bout en bout', async () => 
     },
     body: JSON.stringify({
       adminNote: '',
-      date: '2030-12-01',
+      date: bookedDate,
       time: '11:00'
     })
   });
@@ -318,7 +350,7 @@ test('les parcours rendez-vous et admin fonctionnent bout en bout', async () => 
     },
     body: JSON.stringify({
       status: 'completed',
-      date: '2030-12-01',
+      date: bookedDate,
       time: '11:00'
     })
   });
@@ -334,7 +366,7 @@ test('les parcours rendez-vous et admin fonctionnent bout en bout', async () => 
   assert.equal(deleted.response.status, 200);
   assert.equal(deleted.payload.deleted, true);
 
-  const missingAfterDelete = await request(`/api/appointments/${encodeURIComponent(appointmentId)}`);
+  const missingAfterDelete = await request(`/api/appointments/${encodeURIComponent(appointmentId)}?token=${encodeURIComponent(accessToken)}`);
   assert.equal(missingAfterDelete.response.status, 404);
 });
 
@@ -406,4 +438,146 @@ test('les formulaires publics secondaires sont relies a des endpoints actifs', a
     submissions.map((entry) => entry.kind).sort(),
     ['comment', 'contact', 'newsletter']
   );
+});
+
+test('les fichiers internes ne sont jamais servis par le site', async () => {
+  fs.writeFileSync(path.join(rootDir, 'data', 'secret-test.db'), 'donnees patients fictives');
+
+  try {
+    const blocked = [
+      '/data/secret-test.db',
+      '/server.js',
+      '/package.json',
+      '/clinic-config.json',
+      '/.git/config',
+      '/.env.example',
+      '/tests/project.test.mjs',
+      '/maintenance/backup.js',
+      '/BACKEND_SETUP.md',
+      '/STATUTS%20CLINIQUE%20MAMOU%20(2).md',
+      '/%2e%2e/etc/passwd',
+      '/css/../server.js'
+    ];
+
+    for (const pathname of blocked) {
+      const { response } = await request(pathname);
+      assert.ok([400, 404].includes(response.status), `${pathname} ne doit pas etre servi (recu ${response.status})`);
+    }
+
+    for (const pathname of ['/', '/index.html', '/css/style.css', '/js/appointments.js']) {
+      const { response } = await request(pathname);
+      assert.equal(response.status, 200, `${pathname} doit rester accessible`);
+    }
+  } finally {
+    fs.rmSync(path.join(rootDir, 'data', 'secret-test.db'), { force: true });
+  }
+});
+
+test('la sante du serveur ne revele aucun rendez-vous', async () => {
+  await jsonPost('/api/appointments', appointmentBody({ time: '15:00', patientPhone: '+22670101010' }));
+  const { response, payload } = await request('/api/health');
+  assert.equal(response.status, 200);
+  assert.equal(payload.lastAppointmentId, undefined);
+  assert.doesNotMatch(JSON.stringify(payload), /RDV-/);
+});
+
+test('les creneaux proposes respectent les horaires et les reservations', async () => {
+  const sunday = futureDate(3, 0);
+  const sundaySlots = await request(`/api/availability?date=${sunday}&doctor=${encodeURIComponent(DOCTOR_B)}`);
+  assert.equal(sundaySlots.response.status, 200);
+  assert.equal(sundaySlots.payload.open, true);
+  assert.equal(sundaySlots.payload.hours, '08:00 - 14:00');
+  const sundayFree = sundaySlots.payload.slots.filter((slot) => slot.available).map((slot) => slot.time);
+  assert.equal(sundayFree[0], '08:00');
+  assert.equal(sundayFree[sundayFree.length - 1], '13:30');
+  assert.doesNotMatch(JSON.stringify(sundaySlots.payload), /patient/i, 'aucune donnee patient');
+
+  const tuesday = futureDate(3, 2);
+  const booked = await jsonPost('/api/appointments', appointmentBody({ doctor: DOCTOR_B, date: tuesday, time: '09:00', patientPhone: '+22670202020' }));
+  assert.equal(booked.response.status, 201);
+
+  const tuesdaySlots = await request(`/api/availability?date=${tuesday}&doctor=${encodeURIComponent(DOCTOR_B)}`);
+  const nine = tuesdaySlots.payload.slots.find((slot) => slot.time === '09:00');
+  assert.equal(nine.available, false);
+  assert.equal(nine.reason, 'taken');
+
+  const otherDoctor = await request(`/api/availability?date=${tuesday}&doctor=${encodeURIComponent(DOCTOR_A)}`);
+  assert.equal(otherDoctor.payload.slots.find((slot) => slot.time === '09:00').available, true);
+
+  const tooFar = await request(`/api/availability?date=${futureDate(400)}`);
+  assert.equal(tooFar.payload.open, false);
+  assert.ok(tooFar.payload.slots.every((slot) => !slot.available));
+
+  const past = await request('/api/availability?date=2020-01-06');
+  assert.ok(past.payload.slots.every((slot) => !slot.available));
+
+  const badDate = await request('/api/availability?date=demain');
+  assert.equal(badDate.response.status, 422);
+});
+
+test('le formulaire public refuse les demandes hors regles de la clinique', async () => {
+  const friday = futureDate(3, 5);
+  const sunday = futureDate(3, 0);
+
+  const cases = [
+    [{ date: friday, time: '18:30' }, /recoit sur rendez-vous de 07:00 - 18:00/],
+    [{ date: sunday, time: '14:00' }, /08:00 - 14:00/],
+    [{ time: '10:15' }, /creneaux proposes/],
+    [{ date: futureDate(200) }, /jours a l avance/],
+    [{ date: '2030-02-31' }, /date du rendez-vous est invalide/],
+    [{ doctor: 'Dr Inconnu' }, /medecin n est pas dans la liste/],
+    [{ service: 'Chirurgie esthetique' }, /service n est pas propose/],
+    [{ patientPhone: '1234' }, /au moins 8 chiffres/],
+    [{ notes: 'x'.repeat(1001) }, /trop long/]
+  ];
+
+  for (const [overrides, expected] of cases) {
+    const { response, payload } = await jsonPost('/api/appointments', appointmentBody({ patientPhone: '+22670303030', ...overrides }));
+    assert.equal(response.status, 422, `${JSON.stringify(overrides).slice(0, 60)} doit etre refuse`);
+    assert.match(payload.error, expected);
+  }
+});
+
+test('un patient sans medecin precis ne bloque pas le creneau et ne peut pas doubler sa demande', async () => {
+  const date = futureDate(10, 3);
+  const first = await jsonPost('/api/appointments', appointmentBody({ doctor: DOCTOR_ANY, date, time: '08:00', patientPhone: '+22670404040' }));
+  assert.equal(first.response.status, 201);
+
+  const second = await jsonPost('/api/appointments', appointmentBody({ doctor: DOCTOR_ANY, date, time: '08:00', patientPhone: '+22670505050' }));
+  assert.equal(second.response.status, 201, 'deux patients sans medecin precis au meme horaire');
+
+  const again = await jsonPost('/api/appointments', appointmentBody({ doctor: DOCTOR_A, date, time: '08:00', patientPhone: '+226 70 40 40 40' }));
+  assert.equal(again.response.status, 409, 'meme patient, meme creneau');
+});
+
+test('un rendez-vous passe peut etre marque termine', async () => {
+  const login = await jsonPost('/api/admin/login', { password: 'change-me' });
+  assert.equal(login.response.status, 200);
+  const cookie = getCookie(login.response);
+
+  const date = futureDate(5, 4);
+  const created = await jsonPost('/api/appointments', appointmentBody({ date, time: '16:00', patientPhone: '+22670606060' }));
+  assert.equal(created.response.status, 201);
+  const id = created.payload.appointment.id;
+
+  // On simule un rendez-vous d'hier en ecrivant directement la date passee en base de test.
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(appointmentsDbPath);
+  db.prepare('UPDATE appointments SET date = ? WHERE id = ?').run(futureDate(-1), id);
+  db.close();
+
+  const done = await request(`/api/admin/appointments/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json; charset=utf-8', Cookie: cookie },
+    body: JSON.stringify({ status: 'completed', date: futureDate(-1), time: '16:00', adminNote: 'Venu' })
+  });
+  assert.equal(done.response.status, 200);
+  assert.equal(done.payload.appointment.status, 'completed');
+
+  const moveToPast = await request(`/api/admin/appointments/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json; charset=utf-8', Cookie: cookie },
+    body: JSON.stringify({ status: 'confirmed', date: futureDate(-2), time: '16:00' })
+  });
+  assert.equal(moveToPast.response.status, 422, 'on ne deplace pas un rendez-vous actif dans le passe');
 });

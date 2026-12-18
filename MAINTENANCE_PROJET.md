@@ -100,6 +100,10 @@ Le serveur expose le site et l'API sur `http://127.0.0.1:3000` par defaut.
 
 ## Regles Metier Actuelles
 
+- Le formulaire public ne propose que les creneaux libres, dans les horaires du jour (voir `BACKEND_SETUP.md`).
+- "Autre / Non specifie" ne bloque pas le creneau des autres patients.
+- Un rendez-vous passe peut etre marque termine; on ne peut pas deplacer un rendez-vous actif dans le passe.
+- La page de confirmation demande le code d'acces du rendez-vous (`token`).
 - Un medecin ne peut pas avoir 2 rendez-vous actifs sur le meme creneau.
 - Un rendez-vous annule ne bloque plus le creneau.
 - Un rendez-vous passe ne peut pas etre cree.
@@ -119,7 +123,8 @@ Le serveur expose le site et l'API sur `http://127.0.0.1:3000` par defaut.
 1. Lancer `node --check server.js`
 2. Lancer `node --check js/appointments.js`
 3. Lancer `node --check js/admin-rendezvous.js`
-4. Redemarrer le serveur avec `node server.js`
-5. Tester un rendez-vous public
-6. Tester une connexion admin puis une mise a jour
+4. Lancer `npm test`
+5. Redemarrer le serveur avec `node server.js`
+6. Tester un rendez-vous public
+7. Tester une connexion admin puis une mise a jour
 

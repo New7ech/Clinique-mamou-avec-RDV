@@ -7,7 +7,20 @@
   // - gère la page de confirmation
   // - prépare les liens rapides de contact
   var API_ENDPOINT = '/api/appointments';
-  var LAST_APPOINTMENT_KEY = 'cliniqueMamouLastAppointmentId';
+  var AVAILABILITY_ENDPOINT = '/api/availability';
+  var LAST_APPOINTMENT_KEY = 'cliniqueMamouLastAppointment';
+  var STATUS_LABELS = {
+    pending: 'En attente de confirmation par la clinique',
+    confirmed: 'Confirmé',
+    completed: 'Terminé',
+    cancelled: 'Annulé'
+  };
+  var REASON_LABELS = {
+    taken: 'déjà pris',
+    past: 'passé',
+    closed: 'fermé',
+    out_of_window: 'indisponible'
+  };
   var CLINIC_PHONE_LABEL = '+226 57 57 19 86';
   var CLINIC_WHATSAPP_DIGITS = '22657571986';
 
@@ -58,9 +71,11 @@
 
     return (
       date.toLocaleDateString('fr-FR', {
+        weekday: 'long',
         day: '2-digit',
         month: 'long',
-        year: 'numeric'
+        year: 'numeric',
+        timeZone: 'UTC'
       }) +
       ' à ' +
       sanitize(timeValue)
@@ -183,7 +198,8 @@
       return null;
     }
 
-    var composed = dateValue + 'T' + (timeValue || '00:00');
+    // Heure du Burkina Faso = UTC+0 toute l'année.
+    var composed = dateValue + 'T' + (timeValue || '00:00') + ':00Z';
     var parsed = new Date(composed);
     return Number.isNaN(parsed.getTime()) ? null : parsed;
   }
@@ -279,20 +295,27 @@
     return payload;
   }
 
-  function storeLastAppointmentId(appointmentId) {
+  // Garde le numéro et le code d'accès du dernier rendez-vous sur cet appareil,
+  // pour que le patient puisse revoir sa confirmation.
+  function storeLastAppointment(appointmentId, token) {
     try {
-      window.localStorage.setItem(LAST_APPOINTMENT_KEY, appointmentId);
+      window.localStorage.setItem(LAST_APPOINTMENT_KEY, JSON.stringify({ id: appointmentId, token: token || '' }));
     } catch (error) {
       // Ignore storage failures.
     }
   }
 
-  function readLastAppointmentId() {
+  function readLastAppointment() {
     try {
-      return sanitize(window.localStorage.getItem(LAST_APPOINTMENT_KEY));
+      var stored = JSON.parse(window.localStorage.getItem(LAST_APPOINTMENT_KEY) || 'null');
+      if (stored && stored.id) {
+        return { id: sanitize(stored.id), token: sanitize(stored.token) };
+      }
     } catch (error) {
-      return '';
+      // Ignore storage failures.
     }
+
+    return { id: '', token: '' };
   }
 
   function formatDate(dateValue) {
@@ -304,9 +327,11 @@
 
     return escapeHtml(
       date.toLocaleDateString('fr-FR', {
+        weekday: 'long',
         day: '2-digit',
         month: 'long',
-        year: 'numeric'
+        year: 'numeric',
+        timeZone: 'UTC'
       })
     );
   }
@@ -375,8 +400,140 @@
       if (config.clinic && config.clinic.phone) {
         CLINIC_PHONE_LABEL = sanitize(config.clinic.phone);
       }
+
+      var dateField = getDateField(form);
+      if (dateField && config.today) {
+        dateField.min = config.today;
+        if (config.bookingWindowDays) {
+          var max = new Date(config.today + 'T00:00:00Z');
+          max.setUTCDate(max.getUTCDate() + Number(config.bookingWindowDays));
+          dateField.max = max.toISOString().slice(0, 10);
+        }
+      }
+
+      form.__clinicConfig = config;
+      return config;
     } catch (error) {
       // Si l'API est inaccessible, les options statiques du HTML restent en place.
+      return null;
+    }
+  }
+
+  function getDateField(form) {
+    return form.querySelector('input[name="appointment_date"], input[name="date"]');
+  }
+
+  function getTimeField(form) {
+    return form.querySelector('[name="appointment_time"], [name="time"]');
+  }
+
+  function getHoursHint(form) {
+    var dateField = getDateField(form);
+    if (!dateField) {
+      return null;
+    }
+
+    var hint = form.querySelector('.appointment-hours-hint');
+    if (!hint) {
+      hint = document.createElement('small');
+      hint.className = 'appointment-hours-hint form-text text-muted';
+      hint.setAttribute('aria-live', 'polite');
+      dateField.parentNode.appendChild(hint);
+    }
+
+    return hint;
+  }
+
+  function setTimeOptions(select, placeholder, slots) {
+    var html = '<option value="">' + escapeHtml(placeholder) + '</option>';
+
+    (slots || []).forEach(function (slot) {
+      if (slot.available) {
+        html += '<option value="' + escapeHtml(slot.time) + '">' + escapeHtml(slot.time) + '</option>';
+      } else if (slot.reason === 'taken') {
+        html += '<option value="' + escapeHtml(slot.time) + '" disabled>' + escapeHtml(slot.time) + ' (' + REASON_LABELS.taken + ')</option>';
+      }
+    });
+
+    select.innerHTML = html;
+  }
+
+  // Interroge le serveur pour proposer uniquement les créneaux libres
+  // de la date (et du médecin) choisis.
+  async function refreshAvailability(form) {
+    var timeField = getTimeField(form);
+    var dateField = getDateField(form);
+
+    if (!timeField || timeField.tagName !== 'SELECT' || !dateField) {
+      return;
+    }
+
+    var hint = getHoursHint(form);
+    var dateValue = sanitize(dateField.value);
+    var doctor = normalizeChoice(sanitize((form.querySelector('[name="doctor"]') || {}).value), 'choisir un m');
+    var previous = sanitize(timeField.value);
+    var requestId = (form.__availabilityRequest || 0) + 1;
+    form.__availabilityRequest = requestId;
+
+    if (!dateValue) {
+      setTimeOptions(timeField, "Choisissez d'abord une date", []);
+      if (hint) {
+        hint.textContent = '';
+      }
+      return;
+    }
+
+    setTimeOptions(timeField, 'Chargement des créneaux...', []);
+
+    try {
+      var url = AVAILABILITY_ENDPOINT + '?date=' + encodeURIComponent(dateValue) +
+        (doctor ? '&doctor=' + encodeURIComponent(doctor) : '');
+      var result = await requestJson(url, { method: 'GET', headers: { Accept: 'application/json' } });
+
+      if (form.__availabilityRequest !== requestId) {
+        return;
+      }
+
+      var freeSlots = (result.slots || []).filter(function (slot) { return slot.available; });
+
+      if (!result.open) {
+        setTimeOptions(timeField, 'Pas de rendez-vous ce jour-là', []);
+        if (hint) {
+          hint.textContent = dateValue > result.maxDate
+            ? 'Les rendez-vous se prennent jusqu\'au ' + formatDate(result.maxDate) + '.'
+            : 'La clinique ne prend pas de rendez-vous ce jour-là. Merci de choisir une autre date.';
+        }
+        return;
+      }
+
+      if (!freeSlots.length) {
+        setTimeOptions(timeField, 'Plus de créneau libre ce jour-là', result.slots);
+        if (hint) {
+          hint.textContent = 'Horaires ce jour : ' + result.hours + '. Tous les créneaux sont pris ou passés, merci de choisir une autre date.';
+        }
+        return;
+      }
+
+      setTimeOptions(timeField, 'Choisir une heure', result.slots);
+      if (previous && freeSlots.some(function (slot) { return slot.time === previous; })) {
+        timeField.value = previous;
+      }
+
+      if (hint) {
+        hint.textContent = 'Horaires ce jour : ' + result.hours + ' · ' + freeSlots.length + ' créneau(x) libre(s).';
+      }
+    } catch (error) {
+      if (form.__availabilityRequest !== requestId) {
+        return;
+      }
+
+      // Repli: si le serveur ne répond pas, on propose les créneaux de la configuration.
+      var config = form.__clinicConfig || {};
+      var fallback = (config.timeSlots || []).map(function (time) { return { time: time, available: true }; });
+      setTimeOptions(timeField, 'Choisir une heure', fallback);
+      if (hint) {
+        hint.textContent = 'Impossible de vérifier les créneaux libres pour le moment. La clinique vous confirmera l\'heure.';
+      }
     }
   }
 
@@ -388,12 +545,24 @@
 
     form.setAttribute('data-appointment-ready', 'true');
 
-    var dateField = form.querySelector('input[name="appointment_date"], input[name="date"]');
+    var dateField = getDateField(form);
     if (dateField) {
       dateField.min = new Date().toISOString().split('T')[0];
+      dateField.addEventListener('change', function () {
+        refreshAvailability(form);
+      });
     }
 
-    loadFormConfig(form);
+    var doctorField = form.querySelector('[name="doctor"]');
+    if (doctorField) {
+      doctorField.addEventListener('change', function () {
+        refreshAvailability(form);
+      });
+    }
+
+    loadFormConfig(form).then(function () {
+      refreshAvailability(form);
+    });
     ensureWhatsAppShortcut(form);
 
     form.addEventListener('submit', async function (event) {
@@ -442,33 +611,39 @@
           throw new Error('Réponse serveur invalide.');
         }
 
-        storeLastAppointmentId(result.appointment.id);
-        window.location.href = 'confirmation.html?appointment=' + encodeURIComponent(result.appointment.id);
+        storeLastAppointment(result.appointment.id, result.accessToken);
+        window.location.href = result.confirmationUrl ||
+          'confirmation.html?appointment=' + encodeURIComponent(result.appointment.id) +
+          '&token=' + encodeURIComponent(result.accessToken || '');
       } catch (error) {
         showFeedback(form, 'error', getApiErrorMessage(error));
         setSubmitState(form, false);
+        // Le créneau a pu être pris entre-temps: on rafraîchit la liste.
+        refreshAvailability(form);
       }
     });
   }
 
-  function getRequestedAppointmentId() {
+  function getRequestedAppointment() {
     var params = new window.URLSearchParams(window.location.search);
     var id = sanitize(params.get('appointment'));
+    var token = sanitize(params.get('token'));
+    var stored = readLastAppointment();
 
     if (id) {
-      return id;
+      return { id: id, token: token || (stored.id === id ? stored.token : '') };
     }
 
-    return readLastAppointmentId();
+    return stored;
   }
 
-  async function fetchAppointmentById(appointmentId) {
+  async function fetchAppointmentById(appointmentId, token) {
     if (!appointmentId) {
       return null;
     }
 
     try {
-      var result = await requestJson(API_ENDPOINT + '/' + encodeURIComponent(appointmentId), {
+      var result = await requestJson(API_ENDPOINT + '/' + encodeURIComponent(appointmentId) + '?token=' + encodeURIComponent(token || ''), {
         method: 'GET',
         headers: {
           Accept: 'application/json'
@@ -505,7 +680,8 @@
     var message =
       document.getElementById('appointment-confirmation-message') || confirmationContent.querySelector('p');
 
-    var appointmentId = getRequestedAppointmentId();
+    var requested = getRequestedAppointment();
+    var appointmentId = requested.id;
 
     if (!appointmentId) {
       if (title) {
@@ -525,7 +701,7 @@
     }
 
     try {
-      var appointment = await fetchAppointmentById(appointmentId);
+      var appointment = await fetchAppointmentById(appointmentId, requested.token);
 
       if (!appointment) {
         if (title) {
@@ -533,7 +709,7 @@
         }
 
         if (message) {
-          message.textContent = 'Le serveur ne retrouve pas ce rendez-vous.';
+          message.textContent = 'Ce lien de rendez-vous est incomplet ou ne correspond à aucune demande.';
         }
 
         detailsContainer.innerHTML =
@@ -545,12 +721,17 @@
       }
 
       if (title) {
-        title.textContent = 'Votre rendez-vous est enregistré';
+        title.textContent = appointment.status === 'confirmed'
+          ? 'Votre rendez-vous est confirmé'
+          : appointment.status === 'cancelled'
+            ? 'Votre rendez-vous est annulé'
+            : 'Votre demande de rendez-vous est enregistrée';
       }
 
       if (message) {
-        message.textContent =
-          "Votre demande est envoyée au serveur. Notre équipe peut maintenant la confirmer depuis l'espace d'administration.";
+        message.textContent = appointment.status === 'pending'
+          ? 'La clinique va confirmer votre rendez-vous et peut vous appeler au numéro indiqué. Gardez votre numéro de rendez-vous.'
+          : 'Pour toute question, appelez la clinique ou écrivez-lui sur WhatsApp en donnant votre numéro de rendez-vous.';
       }
 
       detailsContainer.innerHTML =
@@ -587,7 +768,7 @@
         escapeHtml(appointment.patientEmail || 'Non renseigné') +
         '</p>' +
         '<p class="mb-2"><strong>Statut :</strong> ' +
-        escapeHtml(appointment.status) +
+        escapeHtml(STATUS_LABELS[appointment.status] || appointment.status) +
         '</p>' +
         '<p class="mb-0"><strong>Message :</strong> ' +
         escapeHtml(appointment.notes || 'Aucun message laissé.') +
@@ -615,7 +796,7 @@
 
       detailsContainer.innerHTML =
         '<div class="alert alert-danger mb-4" role="alert">' +
-        'Le serveur de rendez-vous ne répond pas. Démarrez "node server.js" puis rechargez cette page.' +
+        'Le service de rendez-vous ne répond pas pour le moment. Réessayez dans quelques minutes ou appelez la clinique au ' + escapeHtml(CLINIC_PHONE_LABEL) + '.' +
         '</div>';
     }
   }
