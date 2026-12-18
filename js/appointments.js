@@ -21,8 +21,8 @@
     closed: 'fermé',
     out_of_window: 'indisponible'
   };
-  var CLINIC_PHONE_LABEL = '+226 57 57 19 86';
-  var CLINIC_WHATSAPP_DIGITS = '22657571986';
+  var CLINIC_PHONE_LABEL = '+226 65 40 46 28';
+  var CLINIC_WHATSAPP_DIGITS = '22665404628';
 
   function sanitize(value) {
     return String(value || '').trim();
@@ -132,7 +132,7 @@
 
   function buildTelLink() {
     var digits = normalizePhoneDigits(CLINIC_PHONE_LABEL);
-    return digits ? 'tel:+' + digits : 'tel:+22657571986';
+    return digits ? 'tel:+' + digits : 'tel:+22665404628';
   }
 
   function ensureWhatsAppShortcut(form) {
