@@ -130,12 +130,30 @@ Si `NOTIFICATION_WEBHOOK_URL` est defini, le webhook recoit:
 
 Cela permet de choisir cote automatisation quel canal envoyer.
 
+## Regles de reservation (formulaire public)
+
+- Le patient choisit une date, puis une heure parmi les creneaux libres (`GET /api/availability`).
+- Seuls les creneaux de `clinic-config.json` (`timeSlots`) sont proposes, et seulement pendant les horaires du jour (`hours`). Un creneau dure 30 minutes et doit finir avant la fermeture.
+- Les rendez-vous se prennent au plus `bookingWindowDays` jours a l'avance (90 par defaut).
+- Le service et le medecin doivent faire partie des listes de la clinique.
+- "Autre / Non specifie" ne bloque pas le creneau: la clinique attribue le medecin ensuite.
+- Un meme numero de telephone ne peut pas envoyer deux demandes au meme creneau.
+- Heures interpretees a l'heure du Burkina Faso (UTC+0), quel que soit le fuseau du serveur.
+
+## Confidentialite
+
+- Seuls les fichiers du site sont servis (pages `.html` a la racine, `css/`, `js/`, `images/`, `mamouimage/`, `plugins/`). La base `data/`, le code serveur, les fichiers `.md`, la configuration et `.git` ne sont jamais accessibles depuis le navigateur.
+- A la creation, chaque rendez-vous recoit un code d'acces. La page de confirmation du patient (`confirmation.html?appointment=...&token=...`) ne s'affiche qu'avec ce code.
+- `GET /api/health` ne renvoie plus aucun numero de rendez-vous.
+- `TRUST_PROXY=true` seulement derriere un proxy qui ajoute `X-Forwarded-For`.
+
 ## API principale
 
+- `GET /api/availability?date=AAAA-MM-JJ&doctor=...` (creneaux libres, sans donnee patient)
 - `GET /api/admin/session`
 - `POST /api/admin/login`
 - `POST /api/admin/logout`
 - `GET /api/admin/appointments`
 - `PATCH /api/admin/appointments/:id`
-- `GET /api/appointments/:id`
+- `GET /api/appointments/:id?token=...`
 - `POST /api/appointments`

@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node --test --test-isolation=none tests/project.test.mjs",
+    "test": "node --test tests/project.test.mjs",
     "backup": "node maintenance/backup.js",
     "log-rotate": "node maintenance/log-rotate.js",
     "health": "node maintenance/health-check.js"
