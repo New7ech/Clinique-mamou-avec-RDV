@@ -22,6 +22,15 @@ Le serveur expose le site et l'API sur `http://127.0.0.1:3000` par defaut.
 - `js/admin-rendezvous.js`
   Gere la connexion admin, le tableau des rendez-vous, les mises a jour, les actions de contact et la suppression.
 
+- `js/admin-extras.js`
+  Rappels, planning des medecins, comptes des employes et statistiques.
+
+- `lib/accounts.js`
+  Comptes des employes (mots de passe haches).
+
+- `demo.js`
+  Demonstration avec patients fictifs (`npm run demo`).
+
 - `js/admin-agenda.js`
   Gere l'agenda jour / semaine et la fiche de rendez-vous (saisie par l'accueil, modification).
 

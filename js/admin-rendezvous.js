@@ -8,7 +8,6 @@
   var API_CONFIG = '/api/admin/config';
   var API_BACKUP = '/api/admin/backup';
   var API_LOGS = '/api/admin/logs';
-  var API_STATS = '/api/admin/stats';
 
   var state = {
     appointments: [],
@@ -16,7 +15,7 @@
     page: 1,
     pages: 1,
     limit: 50,
-    filters: { status: 'all', doctor: '', date: '' },
+    filters: { status: 'all', doctor: '', date: '', q: '' },
     authenticated: false,
     role: null,
     clinicConfig: null,
@@ -81,6 +80,10 @@
     if (kind !== 'cancelled' && kind !== 'contact' && clinicValue('address', '')) lines.push('Adresse : ' + clinicValue('address', ''));
     lines.push('Numéro : ' + sanitize(appointment.id));
     if (kind === 'confirmed' || kind === 'moved' || kind === 'reminder') {
+      var link = sanitize(state.publicConfig && state.publicConfig.publicBaseUrl);
+      if (link && appointment.accessToken) {
+        lines.push('', 'Déplacer ou annuler : ' + link + '/confirmation.html?appointment=' + encodeURIComponent(appointment.id) + '&token=' + encodeURIComponent(appointment.accessToken));
+      }
       lines.push('', 'En cas d\'empêchement, merci de nous prévenir' + (phone ? ' au ' + phone : '') + '.');
     } else if (phone) {
       lines.push('', 'Téléphone : ' + phone);
@@ -129,7 +132,7 @@
   }
 
   function canDeleteAppointment(status) {
-    return status === 'completed' || status === 'cancelled';
+    return status === 'completed' || status === 'cancelled' || status === 'no_show';
   }
 
   // ── Feedback messages ────────────────────────────────────────────────────────
@@ -185,7 +188,7 @@
 
   // ── Auth state ───────────────────────────────────────────────────────────────
 
-  function setAuthState(authenticated, role) {
+  function setAuthState(authenticated, role, name) {
     state.authenticated = authenticated;
     state.role = authenticated ? (role || 'admin') : null;
 
@@ -205,7 +208,7 @@
     if (roleBadge) {
       if (authenticated) {
         var isSuperAdmin = state.role === 'super_admin';
-        roleBadge.textContent = isSuperAdmin ? 'Super Admin' : 'Administrateur';
+        roleBadge.textContent = name || (isSuperAdmin ? 'Super Admin' : 'Administrateur');
         roleBadge.className = 'badge ' + (isSuperAdmin ? 'badge-warning' : 'badge-info') + ' ml-2';
         roleBadge.style.display = 'inline-block';
       } else {
@@ -235,6 +238,7 @@
 
     if (!authenticated) {
       state.appointments = [];
+      state.publicConfig = null;
       state.role = null;
       if (passwordField) passwordField.value = '';
     }
@@ -243,7 +247,7 @@
   // ── Helpers ──────────────────────────────────────────────────────────────────
 
   function statusLabel(status) {
-    var labels = { pending: 'En attente', confirmed: 'Confirmé', completed: 'Terminé', cancelled: 'Annulé' };
+    var labels = { pending: 'En attente', confirmed: 'Confirmé', completed: 'Terminé', no_show: 'Absent', cancelled: 'Annulé' };
     return labels[status] || status || 'Inconnu';
   }
 
@@ -295,13 +299,13 @@
   // Compteurs de toute la clinique: ils ne dépendent ni des filtres ni de la page.
   function updateStats() {
     var counts = state.counts || {};
-    ['total', 'pending', 'confirmed', 'completed', 'cancelled'].forEach(function (key) {
+    ['total', 'pending', 'confirmed', 'completed', 'no_show', 'cancelled'].forEach(function (key) {
       byId('stat-' + key).textContent = String(counts[key] || 0);
     });
   }
 
   function resetDashboardNumbers() {
-    ['stat-total', 'stat-pending', 'stat-confirmed', 'stat-completed', 'stat-cancelled'].forEach(function (id) {
+    ['stat-total', 'stat-pending', 'stat-confirmed', 'stat-completed', 'stat-no_show', 'stat-cancelled'].forEach(function (id) {
       var el = byId(id); if (el) el.textContent = '0';
     });
     byId('appointments-count').textContent = '0 rendez-vous';
@@ -375,7 +379,7 @@
         '<td>' +
         '<div class="form-group mb-2"><label class="admin-muted mb-1">Statut</label>' +
         '<select class="form-control form-control-sm" data-field="status">' +
-        ['pending', 'confirmed', 'completed', 'cancelled'].map(function (s) {
+        ['pending', 'confirmed', 'completed', 'no_show', 'cancelled'].map(function (s) {
           return '<option value="' + s + '"' + (appointment.status === s ? ' selected' : '') + '>' + statusLabel(s) + '</option>';
         }).join('') + '</select></div>' +
         '<div class="form-group mb-0"><label class="admin-muted mb-1">Note interne</label>' +
@@ -393,7 +397,7 @@
           ? '<a class="btn btn-sm btn-outline-primary mt-1" href="' + escapeHtml(mailLink) + '">Email</a>'
           : '<button class="btn btn-sm btn-outline-primary mt-1" type="button" disabled>Email</button>') +
         '<br><button class="btn btn-sm btn-outline-danger mt-2" type="button" data-delete-id="' + id + '"' + (deletable ? '' : ' disabled') + '>Supprimer</button>' +
-        '<div class="admin-muted mt-1" style="font-size:.8rem;">' + (deletable ? 'Suppression autorisée.' : 'Statut Terminé ou Annulé requis.') + '</div>' +
+        '<div class="admin-muted mt-1" style="font-size:.8rem;">' + (deletable ? 'Suppression autorisée.' : 'Possible une fois Terminé, Absent ou Annulé.') + '</div>' +
         '</td></tr>';
     });
 
@@ -403,7 +407,7 @@
 
   // Médecins, services, horaires et coordonnées de la clinique.
   async function loadPublicConfig() {
-    var result = await requestJson('/api/config', { method: 'GET', headers: { Accept: 'application/json' } });
+    var result = await requestJson(API_CONFIG, { method: 'GET', headers: { Accept: 'application/json' } });
     state.publicConfig = (result && result.config) || {};
     return state.publicConfig;
   }
@@ -439,6 +443,7 @@
     if (state.filters.status !== 'all') params.set('status', state.filters.status);
     if (state.filters.doctor) params.set('doctor', state.filters.doctor);
     if (state.filters.date) params.set('date', state.filters.date);
+    if (state.filters.q) params.set('q', state.filters.q);
     params.set('page', String(state.page));
     params.set('limit', String(state.limit));
 
@@ -504,7 +509,7 @@
     clearAuthFeedback();
     try {
       var result = await requestJson(API_SESSION, { method: 'GET', headers: { Accept: 'application/json' } });
-      setAuthState(Boolean(result.authenticated), result.role);
+      setAuthState(Boolean(result.authenticated), result.role, result.name);
       if (state.authenticated) await loadAppointments();
       else resetDashboardNumbers();
     } catch (error) {
@@ -514,13 +519,12 @@
     }
   }
 
-  async function loginAdmin(password) {
+  async function loginAdmin(username, password) {
     clearFeedback(); clearAuthFeedback();
     try {
-      var result = await requestJson(API_LOGIN, { method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify({ password: password }) });
-      setAuthState(true, result.role);
-      var roleLabel = state.role === 'super_admin' ? 'Super Administrateur' : 'Administrateur';
-      showFeedback('success', 'Connexion établie. Connecté en tant que : ' + roleLabel + '.');
+      var result = await requestJson(API_LOGIN, { method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify({ username: username, password: password }) });
+      setAuthState(true, result.role, result.name);
+      showFeedback('success', 'Connexion établie. Connecté en tant que : ' + result.name + '.');
       await loadAppointments();
     } catch (error) {
       setAuthState(false);
@@ -618,6 +622,7 @@
     renderHoursEditor(config.hours);
     renderListEditor('doctors-editor', config.doctors);
     renderListEditor('services-editor', config.services);
+    document.dispatchEvent(new CustomEvent('clinic:settings', { detail: config }));
   }
 
   async function loadSettings() {
@@ -656,7 +661,8 @@
       },
       hours: getHoursFromEditor(),
       doctors: getListItems('doctors-editor'),
-      services: getListItems('services-editor')
+      services: getListItems('services-editor'),
+      doctorSchedules: window.ClinicExtras.readSchedules()
     };
 
     if (!payload.clinic.name) { showPanelFeedback('settings', 'error', 'Le nom de la clinique est obligatoire.'); return; }
@@ -675,9 +681,17 @@
       if (result && result.config) populateSettingsForm(result.config);
       await loadPublicConfig();
       await loadAppointments();
-      showPanelFeedback('settings', 'success', 'Paramètres enregistrés avec succès. Les changements sont effectifs immédiatement.');
+      var conflicts = result.conflicts || [];
+      if (conflicts.length) {
+        showPanelFeedback('settings', 'error', 'Paramètres enregistrés. Attention, ' + conflicts.length + ' rendez-vous à déplacer, car le médecin ne consulte plus : ' +
+          conflicts.slice(0, 8).map(function (c) { return c.patientName + ' (' + formatPlainDateTime(c.date, c.time) + ')'; }).join(', ') + (conflicts.length > 8 ? '…' : '.'));
+      } else {
+        showPanelFeedback('settings', 'success', 'Paramètres enregistrés avec succès. Les changements sont effectifs immédiatement.');
+      }
+      byId('settings-feedback').scrollIntoView({ behavior: 'smooth', block: 'center' });
     } catch (error) {
       showPanelFeedback('settings', 'error', error.message || 'La sauvegarde a échoué.');
+      byId('settings-feedback').scrollIntoView({ behavior: 'smooth', block: 'center' });
     } finally {
       if (btn) { btn.disabled = false; btn.innerHTML = 'Enregistrer les paramètres <i class="icofont-check ml-2"></i>'; }
     }
@@ -697,42 +711,6 @@
       showPanelFeedback('maintenance', 'error', 'Erreur de sauvegarde: ' + error.message);
     } finally {
       if (btn) { btn.disabled = false; btn.innerHTML = 'Lancer la sauvegarde <i class="icofont-database ml-1"></i>'; }
-    }
-  }
-
-  async function loadStats() {
-    if (!state.authenticated) return;
-    var panel = byId('stats-panel');
-    var content = byId('stats-content');
-    if (!panel || !content) return;
-    panel.style.display = 'block';
-    content.innerHTML = '<p class="admin-muted text-center">Chargement...</p>';
-    try {
-      var r = await requestJson(API_STATS, { method: 'GET', headers: { Accept: 'application/json' } });
-      var byStatus = r.byStatus || {};
-      var byDoctor = r.byDoctor || {};
-      var byService = r.byService || {};
-
-      var doctorRows = Object.keys(byDoctor).sort(function (a, b) { return byDoctor[b] - byDoctor[a]; }).map(function (d) {
-        return '<tr><td>' + escapeHtml(d) + '</td><td class="text-right"><strong>' + byDoctor[d] + '</strong></td></tr>';
-      }).join('');
-      var serviceRows = Object.keys(byService).sort(function (a, b) { return byService[b] - byService[a]; }).map(function (s) {
-        return '<tr><td>' + escapeHtml(s) + '</td><td class="text-right"><strong>' + byService[s] + '</strong></td></tr>';
-      }).join('');
-
-      content.innerHTML =
-        '<div class="row mb-4">' +
-        '<div class="col-md-3 col-6 mb-3"><div class="border rounded p-3 text-center"><p class="admin-muted mb-1">Total</p><h3>' + r.total + '</h3></div></div>' +
-        '<div class="col-md-3 col-6 mb-3"><div class="border rounded p-3 text-center"><p class="admin-muted mb-1">Ce mois</p><h3>' + r.thisMonth + '</h3></div></div>' +
-        '<div class="col-md-3 col-6 mb-3"><div class="border rounded p-3 text-center"><p class="admin-muted mb-1">En attente</p><h3 class="text-warning">' + (byStatus.pending || 0) + '</h3></div></div>' +
-        '<div class="col-md-3 col-6 mb-3"><div class="border rounded p-3 text-center"><p class="admin-muted mb-1">Confirmés</p><h3 class="text-success">' + (byStatus.confirmed || 0) + '</h3></div></div>' +
-        '</div>' +
-        '<div class="row">' +
-        '<div class="col-lg-6 mb-3"><h6 class="font-weight-bold">Par médecin</h6><table class="table table-sm table-bordered"><tbody>' + (doctorRows || '<tr><td colspan="2" class="text-center admin-muted">Aucune donnée</td></tr>') + '</tbody></table></div>' +
-        '<div class="col-lg-6 mb-3"><h6 class="font-weight-bold">Par service</h6><table class="table table-sm table-bordered"><tbody>' + (serviceRows || '<tr><td colspan="2" class="text-center admin-muted">Aucune donnée</td></tr>') + '</tbody></table></div>' +
-        '</div>';
-    } catch (error) {
-      content.innerHTML = '<p class="text-danger">Erreur: ' + escapeHtml(error.message) + '</p>';
     }
   }
 
@@ -788,7 +766,7 @@
       event.preventDefault();
       var password = sanitize(byId('admin-password').value);
       if (!password) { showAuthFeedback('danger', 'Le mot de passe est obligatoire.'); return; }
-      loginAdmin(password);
+      loginAdmin(sanitize(byId('admin-username').value), password);
     });
 
     // Logout
@@ -798,6 +776,11 @@
     byId('status-filter').addEventListener('change', function (e) { state.filters.status = sanitize(e.target.value) || 'all'; state.page = 1; loadAppointments(); });
     byId('doctor-filter').addEventListener('change', function (e) { state.filters.doctor = sanitize(e.target.value); state.page = 1; loadAppointments(); });
     byId('date-filter').addEventListener('change', function (e) { state.filters.date = sanitize(e.target.value); state.page = 1; loadAppointments(); });
+    var searchTimer = null;
+    byId('search-filter').addEventListener('input', function (e) {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(function () { state.filters.q = sanitize(e.target.value); state.page = 1; loadAppointments(); }, 350);
+    });
     byId('refresh-admin').addEventListener('click', loadAppointments);
 
     // Pagination
@@ -848,7 +831,6 @@
 
     // Maintenance tab
     byId('backup-db-btn').addEventListener('click', backupDb);
-    byId('load-stats-btn').addEventListener('click', loadStats);
     byId('load-logs-btn').addEventListener('click', loadLogs);
   }
 
@@ -869,7 +851,8 @@
     loadAppointments: loadAppointments,
     updateAppointment: updateAppointment,
     handleSessionError: handleSessionError,
-    showFeedback: showFeedback
+    showFeedback: showFeedback,
+    showPanelFeedback: showPanelFeedback
   };
 
   // ── Init ─────────────────────────────────────────────────────────────────────

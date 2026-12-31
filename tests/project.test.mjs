@@ -150,6 +150,7 @@ before(async () => {
   process.env.PORT = String(port);
   process.env.HOST = '127.0.0.1';
   process.env.ADMIN_PASSWORD = 'mot-de-passe-de-test';
+  process.env.SUPER_ADMIN_PASSWORD = 'super-mot-de-passe-de-test';
   process.env.APPOINTMENTS_DB_PATH = appointmentsDbPath;
   process.env.NOTIFICATIONS_LOG_PATH = notificationsLogPath;
   process.env.FORM_SUBMISSIONS_LOG_PATH = formSubmissionsLogPath;
@@ -454,6 +455,8 @@ test('les fichiers internes ne sont jamais servis par le site', async () => {
       '/.env.example',
       '/tests/project.test.mjs',
       '/maintenance/backup.js',
+      '/lib/accounts.js',
+      '/demo.js',
       '/BACKEND_SETUP.md',
       '/STATUTS%20CLINIQUE%20MAMOU%20(2).md',
       '/%2e%2e/etc/passwd',
@@ -583,8 +586,12 @@ test('un rendez-vous passe peut etre marque termine', async () => {
   assert.equal(moveToPast.response.status, 422, 'on ne deplace pas un rendez-vous actif dans le passe');
 });
 
-async function loginAsAdmin() {
-  const login = await jsonPost('/api/admin/login', { password: 'mot-de-passe-de-test' });
+async function loginAsSuperAdmin() {
+  return loginAsAdmin('super-mot-de-passe-de-test');
+}
+
+async function loginAsAdmin(password = 'mot-de-passe-de-test') {
+  const login = await jsonPost('/api/admin/login', { password });
   assert.equal(login.response.status, 200);
   return { Cookie: getCookie(login.response), 'Content-Type': 'application/json; charset=utf-8' };
 }
@@ -669,4 +676,91 @@ test('le mot de passe d exemple est refuse et remplace par un mot de passe tempo
     child.kill();
     await closed;
   }
+});
+
+test('planning: un medecin absent n est ni propose ni reservable, et les conflits sont signales', async () => {
+  const headers = await loginAsSuperAdmin();
+  const date = futureDate(30, 3);
+  const booked = await jsonPost('/api/appointments', appointmentBody({ doctor: DOCTOR_B, date, time: '15:00', patientPhone: '70123123' }));
+  assert.equal(booked.response.status, 201);
+
+  const save = (doctorSchedules) => request('/api/admin/config', { method: 'PATCH', headers, body: JSON.stringify({ doctorSchedules }) });
+  assert.equal((await save({ [DOCTOR_B]: { days: { Mercredi: 'le matin' } } })).response.status, 422);
+
+  const saved = await save({ [DOCTOR_B]: { days: { Mercredi: '08:00 - 10:00, 11:00 - 12:00' }, absences: [{ from: futureDate(37, 4), to: '', reason: 'MOTIF-PRIVE' }] } });
+  assert.equal(saved.response.status, 200);
+  assert.deepEqual(saved.payload.conflicts.map((item) => item.id), [booked.payload.appointment.id]);
+  assert.equal(fs.existsSync(path.join(tempDir, 'clinic-config.json')), true, 'reglages a cote de la base');
+
+  const slots = (await request(`/api/availability?date=${date}&doctor=${encodeURIComponent(DOCTOR_B)}`)).payload.slots;
+  assert.deepEqual(slots.filter((slot) => slot.available).map((slot) => slot.time), ['08:00', '08:30', '09:00', '09:30', '11:00', '11:30']);
+  const absent = (await request(`/api/availability?date=${futureDate(37, 4)}&doctor=${encodeURIComponent(DOCTOR_B)}`)).payload.slots;
+  assert.ok(absent.every((slot) => !slot.available));
+  assert.equal((await jsonPost('/api/appointments', appointmentBody({ doctor: DOCTOR_B, date, time: '14:00' }))).response.status, 422);
+  assert.doesNotMatch(JSON.stringify((await request('/api/config')).payload), /MOTIF-PRIVE|doctorSchedules/);
+
+  // Terminer un rendez-vous tombe pendant une absence reste possible.
+  const done = await request(`/api/admin/appointments/${booked.payload.appointment.id}`, { method: 'PATCH', headers, body: JSON.stringify({ status: 'no_show' }) });
+  assert.equal(done.response.status, 200);
+  await save({});
+});
+
+test('le patient deplace puis annule avec son code, et l historique garde la trace', async () => {
+  const date = futureDate(40, 1);
+  const created = await jsonPost('/api/appointments', appointmentBody({ date, time: '08:00', patientPhone: '70456456' }));
+  const { id } = created.payload.appointment;
+  const token = created.payload.accessToken;
+  await jsonPost('/api/appointments', appointmentBody({ date, time: '08:30', patientPhone: '70456457' }));
+
+  assert.equal((await jsonPost(`/api/appointments/${id}/cancel`, { token: 'faux' })).response.status, 404);
+  assert.equal((await jsonPost(`/api/appointments/${id}/reschedule`, { token, date, time: '08:30' })).response.status, 409);
+  assert.equal((await jsonPost(`/api/appointments/${id}/reschedule`, { token, date, time: '23:00' })).response.status, 422);
+
+  const headers = await loginAsAdmin();
+  await request(`/api/admin/appointments/${id}`, { method: 'PATCH', headers, body: JSON.stringify({ status: 'confirmed' }) });
+  await jsonPost(`/api/admin/appointments/${id}/reminder`, {}, headers);
+  const moved = await jsonPost(`/api/appointments/${id}/reschedule`, { token, date, time: '09:30' });
+  assert.equal(moved.payload.appointment.status, 'pending');
+  const found = await request('/api/admin/appointments?q=70456456', { headers });
+  assert.equal(found.payload.appointments[0].reminderAt, '');
+
+  assert.equal((await jsonPost(`/api/appointments/${id}/cancel`, { token })).payload.appointment.status, 'cancelled');
+  assert.equal((await jsonPost(`/api/appointments/${id}/cancel`, { token })).response.status, 422);
+
+  const history = await request(`/api/admin/appointments/${id}/history`, { headers });
+  assert.deepEqual(history.payload.events.map((event) => event.actor), ['Patient', 'Patient', 'Administrateur', 'Administrateur', 'Patient']);
+  assert.equal((await request(`/api/admin/appointments/${id}/history`)).response.status, 401);
+});
+
+test('comptes: creation, droits, desactivation immediate, mot de passe jamais en clair', async () => {
+  const superHeaders = await loginAsSuperAdmin();
+  const account = { username: 'awa.accueil', displayName: 'Awa Accueil', password: 'secret-accueil', role: 'admin' };
+  assert.equal((await jsonPost('/api/admin/users', account, await loginAsAdmin())).response.status, 403);
+  assert.equal((await jsonPost('/api/admin/users', { ...account, password: 'court' }, superHeaders)).response.status, 422);
+  const created = await jsonPost('/api/admin/users', account, superHeaders);
+  assert.equal(created.response.status, 201);
+  assert.equal((await jsonPost('/api/admin/users', account, superHeaders)).response.status, 422);
+
+  assert.equal((await jsonPost('/api/admin/login', { username: 'awa.accueil', password: 'mauvais-mot' })).response.status, 401);
+  const login = await jsonPost('/api/admin/login', { username: 'Awa.Accueil', password: 'secret-accueil' });
+  assert.equal(login.payload.name, 'Awa Accueil');
+  const headers = { Cookie: getCookie(login.response), 'Content-Type': 'application/json; charset=utf-8' };
+  assert.equal((await request('/api/admin/users', { headers })).response.status, 403);
+
+  const list = await request('/api/admin/users', { headers: superHeaders });
+  assert.doesNotMatch(JSON.stringify(list.payload), /secret-accueil|passwordHash/);
+  await request(`/api/admin/users/${created.payload.user.id}`, { method: 'PATCH', headers: superHeaders, body: JSON.stringify({ active: false }) });
+  assert.equal((await request('/api/admin/appointments', { headers })).response.status, 401);
+  assert.equal((await jsonPost('/api/admin/login', { username: 'awa.accueil', password: 'secret-accueil' })).response.status, 401);
+});
+
+test('l export neutralise les formules et les statistiques calculent les absences', async () => {
+  const headers = await loginAsAdmin();
+  await jsonPost('/api/appointments', appointmentBody({ date: futureDate(45, 2), time: '08:00', patientName: '=HYPERLINK("x")', patientPhone: '70999111' }));
+  const csv = (await request('/api/admin/export', { headers })).payload;
+  assert.match(csv, /"'=HYPERLINK/);
+  assert.match(csv, /"ID";"Statut"/);
+  const stats = (await request('/api/admin/stats', { headers })).payload;
+  const { completed, no_show: noShow } = stats.byStatus;
+  assert.equal(stats.noShowRate, Math.round((noShow / (completed + noShow)) * 100));
 });

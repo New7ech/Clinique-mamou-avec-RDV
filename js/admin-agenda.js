@@ -10,7 +10,7 @@
   var SLOT_MINUTES = 30;
   var DAY_NAMES = ['Dimanche', 'Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi'];
 
-  var agenda = { view: 'day', date: '', doctor: '', appointments: [], request: 0, loaded: false };
+  var agenda = { view: 'day', date: '', doctor: '', appointments: [], unavailable: {}, request: 0, loaded: false };
   // Rendez-vous ouvert dans la fiche; null = création.
   var editing = null;
   var timesRequest = 0;
@@ -142,7 +142,8 @@
       html += '<tr' + (isNow ? ' class="is-now"' : '') + '><th class="agenda-time" scope="row">' + toTime(slot) + '</th>';
       columns.forEach(function (column) {
         var open = ranges[column.date];
-        var isOpen = open && slot >= open.open && slot + SLOT_MINUTES <= open.close;
+        var isOff = Boolean(agenda.unavailable[column.doctor + '|' + column.date + '|' + toTime(slot)]);
+        var isOpen = open && !isOff && slot >= open.open && slot + SLOT_MINUTES <= open.close;
         var events = appointments.filter(function (a) {
           return a.date === column.date && floorSlot(toMinutes(a.time)) === slot && (agenda.view === 'week' || a.doctor === column.doctor);
         });
@@ -151,7 +152,7 @@
         var busy = events.some(function (a) { return a.status === 'pending' || a.status === 'confirmed'; });
         var bookable = isOpen && (shared || !busy) && column.date <= maxDate &&
           (column.date > today() || (column.date === today() && slot + SLOT_MINUTES > nowMinutes));
-        html += '<td' + (isOpen ? '' : ' class="is-closed"') + '>' + events.map(renderEvent).join('') +
+        html += '<td' + (isOpen ? '' : ' class="is-closed" title="' + (isOff ? 'Ce médecin ne consulte pas' : 'Clinique fermée') + '"') + '>' + events.map(renderEvent).join('') +
           (bookable
             ? '<button type="button" class="agenda-free" data-free-date="' + column.date + '" data-free-time="' + toTime(slot) + '" data-free-doctor="' + escapeHtml(column.doctor || '') +
               '" aria-label="Ajouter un rendez-vous, ' + escapeHtml(column.label) + ' à ' + toTime(slot) + '">+ Ajouter</button>'
@@ -188,6 +189,8 @@
       if (request !== agenda.request) return;
       feedback.style.display = 'none';
       agenda.appointments = result.appointments || [];
+      agenda.unavailable = {};
+      (result.unavailable || []).forEach(function (key) { agenda.unavailable[key] = true; });
       renderDoctorSelect();
       render();
     } catch (error) {
@@ -253,10 +256,38 @@
     byId('modal-tel-link').href = 'tel:' + sanitize(editing.patientPhone).replace(/[^\d+]/g, '');
   }
 
+  // Historique du dossier et autres rendez-vous du même numéro.
+  async function loadHistory() {
+    var box = byId('modal-history');
+    box.innerHTML = '';
+    if (!editing) return;
+    var id = editing.id;
+    try {
+      var result = await admin.requestJson('/api/admin/appointments/' + encodeURIComponent(id) + '/history', {});
+      if (!editing || editing.id !== id) return;
+      var absences = result.others.filter(function (o) { return o.status === 'no_show'; }).length;
+      box.innerHTML =
+        (result.others.length
+          ? '<details class="mb-2"><summary>Autres rendez-vous de ce numéro (' + result.others.length + ')' +
+            (absences ? ' <span class="badge badge-danger">' + absences + ' absence' + (absences > 1 ? 's' : '') + '</span>' : '') + '</summary><ul class="mt-2 mb-0 pl-3">' +
+            result.others.slice(0, 20).map(function (o) {
+              return '<li>' + escapeHtml(formatDay(o.date, { day: '2-digit', month: '2-digit', year: 'numeric' }) + ' à ' + o.time + ' · ' + o.patientName + ' · ' + o.service + ' · ' + admin.statusLabel(o.status)) + '</li>';
+            }).join('') + '</ul></details>'
+          : '') +
+        '<details><summary>Historique (' + result.events.length + ')</summary><ul class="mt-2 mb-0 pl-3">' +
+        (result.events.map(function (e) {
+          return '<li><strong>' + escapeHtml(formatDay(e.at.slice(0, 10), { day: '2-digit', month: '2-digit' }) + ' ' + e.at.slice(11, 16)) + '</strong> · ' +
+            escapeHtml(e.actor + ' · ' + e.action + (e.detail ? ' : ' + e.detail : '')) + '</li>';
+        }).join('') || '<li>Aucun événement enregistré.</li>') + '</ul></details>';
+    } catch (error) {
+      if (!admin.handleSessionError(error)) box.textContent = 'Historique indisponible.';
+    }
+  }
+
   function openModal(appointment, defaults) {
     editing = appointment || null;
     var values = appointment || defaults || {};
-    var statuses = editing ? ['pending', 'confirmed', 'completed', 'cancelled'] : ['confirmed', 'pending'];
+    var statuses = editing ? ['pending', 'confirmed', 'completed', 'no_show', 'cancelled'] : ['confirmed', 'pending'];
     var config = admin.state.publicConfig || {};
     var unassigned = configuredDoctors().filter(admin.isUnassignedDoctor)[0];
 
@@ -281,6 +312,7 @@
     byId('modal-time').innerHTML = '';
     refreshTimes(values.time);
     syncContact();
+    loadHistory();
     window.$('#appointment-modal').modal('show');
   }
 
@@ -328,7 +360,9 @@
         message = 'Rendez-vous créé. Vous pouvez envoyer le message au patient.';
       }
       syncContact();
+      loadHistory();
       modalFeedback('success', message);
+      document.dispatchEvent(new CustomEvent('clinic:appointments'));
       await Promise.all([admin.loadAppointments(), agenda.loaded ? loadAgenda() : null]);
     } catch (error) {
       if (admin.handleSessionError(error)) { window.$('#appointment-modal').modal('hide'); return; }
@@ -388,4 +422,6 @@
     });
     byId('appointment-modal-form').addEventListener('submit', submitModal);
   });
+
+  window.ClinicAgenda = { openModal: openModal, today: today, addDays: addDays, formatDay: formatDay };
 })();

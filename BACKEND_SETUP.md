@@ -129,6 +129,27 @@ Si `NOTIFICATION_WEBHOOK_URL` est defini, le webhook recoit:
 
 Cela permet de choisir cote automatisation quel canal envoyer.
 
+## Demonstration
+
+`npm run demo` lance le site avec une base a part (`data/demo`), recreee a chaque lancement et remplie de patients fictifs. Le mot de passe Super Admin s'affiche au demarrage (`DEMO_PASSWORD` pour le choisir). Aucun email ni webhook n'est envoye.
+
+## Emplacement des donnees
+
+Journaux, reglages (`clinic-config.json`) et sauvegardes (`backups/`) sont ranges dans le dossier de la base. Le fichier `clinic-config.json` a la racine ne sert que de valeurs de depart: les reglages modifies depuis l'administration vont dans `data/clinic-config.json`.
+
+## Sauvegarde et restauration
+
+- Une copie `auto-...db` par jour dans `data/backups/`, 30 conservees. Copiez-les aussi hors du serveur.
+- Pour restaurer: arreter le serveur, remplacer `data/appointments.db` par la copie choisie, relancer.
+
+## Comptes, planning, historique
+
+- Comptes des employes: Parametres > Comptes (Super Admin). Les mots de passe `ADMIN_PASSWORD` et `SUPER_ADMIN_PASSWORD` restent utilisables avec l'identifiant vide.
+- Planning des medecins: Parametres > Planning. Une case vide suit les horaires de la clinique.
+- Le patient peut deplacer ou annuler depuis sa page de confirmation. Un rendez-vous deplace repasse en attente.
+- Historique: table `appointment_events`, sans nom ni telephone de patient.
+- Avec `PUBLIC_BASE_URL` en `https://`, le cookie admin est marque `Secure` et les messages WhatsApp contiennent le lien de gestion du rendez-vous.
+
 ## Regles de reservation (formulaire public)
 
 - Le patient choisit une date, puis une heure parmi les creneaux libres (`GET /api/availability`).
@@ -159,3 +180,7 @@ Cela permet de choisir cote automatisation quel canal envoyer.
 - `PATCH /api/admin/appointments/:id`
 - `GET /api/appointments/:id?token=...`
 - `POST /api/appointments`
+- `POST /api/appointments/:id/cancel` et `/reschedule` (avec le code d'acces du patient)
+- `GET /api/admin/appointments/:id/history`, `POST /api/admin/appointments/:id/reminder`
+- `GET/POST /api/admin/users`, `PATCH /api/admin/users/:id` (Super Admin)
+- `GET /api/admin/stats?from=...&to=...`

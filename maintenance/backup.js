@@ -8,8 +8,8 @@ const path = require('path');
 
 const ROOT_DIR = path.join(__dirname, '..');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
-const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 const DB_FILE = process.env.APPOINTMENTS_DB_PATH || path.join(DATA_DIR, 'appointments.db');
+const BACKUPS_DIR = path.join(path.dirname(path.resolve(DB_FILE)), 'backups');
 
 if (!fs.existsSync(DB_FILE)) {
   console.error('[ERREUR] Base de données introuvable:', DB_FILE);

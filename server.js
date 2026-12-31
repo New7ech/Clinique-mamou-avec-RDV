@@ -11,6 +11,7 @@ const { DatabaseSync } = require('node:sqlite');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
+const { AccountError, createAccountStore } = require('./lib/accounts');
 
 // Sur Windows, certaines variables utilisateur ne sont pas rechargees
 // automatiquement dans les terminaux deja ouverts. On lit donc aussi HKCU\Environment.
@@ -69,8 +70,13 @@ const ROOT_DIR = __dirname;
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const LEGACY_APPOINTMENTS_FILE = path.join(DATA_DIR, 'appointments.json');
 const APPOINTMENTS_DB_FILE = getConfigValue('APPOINTMENTS_DB_PATH', path.join(DATA_DIR, 'appointments.db'));
-const NOTIFICATIONS_LOG = getConfigValue('NOTIFICATIONS_LOG_PATH', path.join(DATA_DIR, 'notifications.log'));
-const FORM_SUBMISSIONS_LOG = getConfigValue('FORM_SUBMISSIONS_LOG_PATH', path.join(DATA_DIR, 'form-submissions.log'));
+// Journaux, reglages et sauvegardes suivent la base: une base a part (demo, test)
+// ne se melange donc jamais aux donnees reelles.
+const STORE_DIR = path.dirname(path.resolve(APPOINTMENTS_DB_FILE));
+const NOTIFICATIONS_LOG = getConfigValue('NOTIFICATIONS_LOG_PATH', path.join(STORE_DIR, 'notifications.log'));
+const FORM_SUBMISSIONS_LOG = getConfigValue('FORM_SUBMISSIONS_LOG_PATH', path.join(STORE_DIR, 'form-submissions.log'));
+// Mode demonstration (npm run demo): aucun envoi externe, meme si des cles sont configurees.
+const DEMO_MODE = process.env.DEMO_MODE === '1';
 // Mots de passe d'exemple: connus de tous, donc jamais acceptes.
 const PLACEHOLDER_PASSWORDS = ['change-me', 'changez-moi-imperativement', 'super-mot-de-passe-different'];
 const isPlaceholderPassword = (value) => PLACEHOLDER_PASSWORDS.includes(value.toLowerCase());
@@ -89,15 +95,23 @@ const CLINIC_NOTIFICATION_EMAIL = getConfigValue('CLINIC_NOTIFICATION_EMAIL', 'c
 const CLINIC_REPLY_EMAIL = getConfigValue('CLINIC_REPLY_EMAIL', CLINIC_NOTIFICATION_EMAIL);
 const CLINIC_WHATSAPP_NUMBER = getConfigValue('CLINIC_WHATSAPP_NUMBER', CLINIC_PHONE);
 const PUBLIC_BASE_URL = getConfigValue('PUBLIC_BASE_URL');
-const CLINIC_CONFIG_FILE = path.join(ROOT_DIR, 'clinic-config.json');
-const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
+// clinic-config.json (suivi par git) donne les valeurs de depart; les reglages modifies depuis
+// l'administration sont enregistres a cote de la base, pour ne pas gener les mises a jour du code.
+const CLINIC_CONFIG_TEMPLATE = path.join(ROOT_DIR, 'clinic-config.json');
+const CLINIC_CONFIG_FILE = path.join(STORE_DIR, 'clinic-config.json');
+const BACKUPS_DIR = path.join(STORE_DIR, 'backups');
+const AUTO_BACKUPS_KEPT = 30;
+const OUTGOING_TIMEOUT_MS = 10 * 1000;
+const APPOINTMENT_STATUSES = ['pending', 'confirmed', 'completed', 'no_show', 'cancelled'];
+const ACTIVE_STATUSES = ['pending', 'confirmed'];
 const BREVO_API_URL = getConfigValue('BREVO_API_URL', 'https://api.brevo.com/v3/smtp/email');
-const BREVO_API_KEY = getConfigValue('BREVO_API_KEY');
+const BREVO_API_KEY = DEMO_MODE ? '' : getConfigValue('BREVO_API_KEY');
 const BREVO_SENDER_EMAIL = getConfigValue('BREVO_SENDER_EMAIL', CLINIC_NOTIFICATION_EMAIL);
 const BREVO_SENDER_NAME = getConfigValue('BREVO_SENDER_NAME', CLINIC_NAME);
 const BREVO_SANDBOX = ['1', 'true', 'yes', 'on'].includes(getConfigValue('BREVO_SANDBOX').toLowerCase());
 let APPOINTMENTS_DB = null;
 let APPOINTMENTS_DB_STATEMENTS = null;
+let ACCOUNTS = null;
 
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX = 60;
@@ -182,14 +196,26 @@ function ensureDataStore() {
         '  patientEmail TEXT NOT NULL DEFAULT \'\',',
         '  notes TEXT NOT NULL DEFAULT \'\',',
         '  source TEXT NOT NULL DEFAULT \'web\',',
-        '  accessToken TEXT NOT NULL DEFAULT \'\'',
+        '  accessToken TEXT NOT NULL DEFAULT \'\',',
+        '  reminderAt TEXT NOT NULL DEFAULT \'\'',
         ');',
+        // Historique: qui a fait quoi. Aucune donnee patient n'y est copiee.
+        'CREATE TABLE IF NOT EXISTS appointment_events (',
+        '  id INTEGER PRIMARY KEY AUTOINCREMENT,',
+        '  appointmentId TEXT NOT NULL,',
+        '  at TEXT NOT NULL,',
+        '  actor TEXT NOT NULL,',
+        '  action TEXT NOT NULL,',
+        '  detail TEXT NOT NULL DEFAULT \'\'',
+        ');',
+        'CREATE INDEX IF NOT EXISTS idx_events_appointment ON appointment_events(appointmentId);',
         'CREATE INDEX IF NOT EXISTS idx_appointments_schedule ON appointments(doctor, date, time);',
         'CREATE INDEX IF NOT EXISTS idx_appointments_status ON appointments(status);'
       ].join('\n')
     );
 
     ensureAppointmentSchema();
+    ACCOUNTS = createAccountStore(APPOINTMENTS_DB);
 
     APPOINTMENTS_DB_STATEMENTS = {
       countAll: APPOINTMENTS_DB.prepare('SELECT COUNT(*) AS total FROM appointments'),
@@ -197,13 +223,20 @@ function ensureDataStore() {
       insert: APPOINTMENTS_DB.prepare(
         [
           'INSERT OR REPLACE INTO appointments (',
-          '  id, status, createdAt, updatedAt, adminNote, service, doctor, date, time, patientName, patientPhone, patientEmail, notes, source, accessToken',
-          ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          '  id, status, createdAt, updatedAt, adminNote, service, doctor, date, time, patientName, patientPhone, patientEmail, notes, source, accessToken, reminderAt',
+          ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         ].join('\n')
+      ),
+      deleteOne: APPOINTMENTS_DB.prepare('DELETE FROM appointments WHERE id = ?'),
+      insertEvent: APPOINTMENTS_DB.prepare(
+        'INSERT INTO appointment_events (appointmentId, at, actor, action, detail) VALUES (?, ?, ?, ?, ?)'
+      ),
+      selectEvents: APPOINTMENTS_DB.prepare(
+        'SELECT at, actor, action, detail FROM appointment_events WHERE appointmentId = ? ORDER BY id DESC'
       ),
       selectAll: APPOINTMENTS_DB.prepare(
         [
-          'SELECT id, status, createdAt, updatedAt, adminNote, service, doctor, date, time, patientName, patientPhone, patientEmail, notes, source, accessToken',
+          'SELECT id, status, createdAt, updatedAt, adminNote, service, doctor, date, time, patientName, patientPhone, patientEmail, notes, source, accessToken, reminderAt',
           'FROM appointments',
           'ORDER BY date ASC, time ASC, createdAt DESC'
         ].join('\n')
@@ -219,6 +252,7 @@ function closeDataStore() {
     APPOINTMENTS_DB.close();
     APPOINTMENTS_DB = null;
     APPOINTMENTS_DB_STATEMENTS = null;
+    ACCOUNTS = null;
   }
 }
 
@@ -237,6 +271,10 @@ function ensureAppointmentSchema() {
 
   if (!names.has('accessToken')) {
     APPOINTMENTS_DB.exec("ALTER TABLE appointments ADD COLUMN accessToken TEXT NOT NULL DEFAULT ''");
+  }
+
+  if (!names.has('reminderAt')) {
+    APPOINTMENTS_DB.exec("ALTER TABLE appointments ADD COLUMN reminderAt TEXT NOT NULL DEFAULT ''");
   }
 }
 
@@ -258,7 +296,8 @@ function normalizeStoredAppointment(appointment) {
     patientEmail: sanitize(appointment.patientEmail),
     notes: sanitize(appointment.notes),
     source: sanitize(appointment.source) || 'web',
-    accessToken: sanitize(appointment.accessToken)
+    accessToken: sanitize(appointment.accessToken),
+    reminderAt: sanitize(appointment.reminderAt)
   };
 }
 
@@ -280,7 +319,8 @@ function getAppointmentStatementValues(appointment) {
     normalized.patientEmail,
     normalized.notes,
     normalized.source,
-    normalized.accessToken
+    normalized.accessToken,
+    normalized.reminderAt
   ];
 }
 
@@ -336,9 +376,39 @@ function readAppointments() {
   return APPOINTMENTS_DB_STATEMENTS.selectAll.all().map(mapAppointmentRow);
 }
 
-function writeAppointments(appointments) {
+// N'ecrit que le rendez-vous concerne, jamais toute la base.
+function saveAppointment(appointment) {
   ensureDataStore();
-  replaceAppointmentsInDatabase(Array.isArray(appointments) ? appointments : []);
+  APPOINTMENTS_DB_STATEMENTS.insert.run(...getAppointmentStatementValues(appointment));
+}
+
+function recordEvent(appointmentId, actor, action, detail = '') {
+  ensureDataStore();
+  APPOINTMENTS_DB_STATEMENTS.insertEvent.run(appointmentId, new Date().toISOString(), actor, action, detail);
+}
+
+function createDatabaseBackup(prefix) {
+  fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const backupPath = path.join(BACKUPS_DIR, `${prefix}-${timestamp}.db`);
+  fs.copyFileSync(APPOINTMENTS_DB_FILE, backupPath);
+  return backupPath;
+}
+
+// Une sauvegarde automatique par jour; les plus anciennes sont supprimees au-dela de 30.
+function runDailyBackup() {
+  try {
+    ensureDataStore();
+    const listAuto = () =>
+      fs.existsSync(BACKUPS_DIR) ? fs.readdirSync(BACKUPS_DIR).filter((file) => /^auto-.*\.db$/.test(file)).sort() : [];
+    if (listAuto().some((file) => file.startsWith(`auto-${getClinicToday()}`))) {
+      return;
+    }
+    createDatabaseBackup('auto');
+    listAuto().slice(0, -AUTO_BACKUPS_KEPT).forEach((file) => fs.unlinkSync(path.join(BACKUPS_DIR, file)));
+  } catch (error) {
+    console.error('Sauvegarde automatique impossible:', error.message);
+  }
 }
 
 function sanitize(value) {
@@ -402,17 +472,20 @@ function rotateLogIfNeeded(logPath) {
 }
 
 function loadClinicConfig() {
-  try {
-    if (fs.existsSync(CLINIC_CONFIG_FILE)) {
-      return JSON.parse(fs.readFileSync(CLINIC_CONFIG_FILE, 'utf8'));
+  for (const file of [CLINIC_CONFIG_FILE, CLINIC_CONFIG_TEMPLATE]) {
+    try {
+      if (fs.existsSync(file)) {
+        return JSON.parse(fs.readFileSync(file, 'utf8'));
+      }
+    } catch (error) {
+      console.error(`Configuration illisible (${file}):`, error.message);
     }
-  } catch (error) {
-    // fall through to defaults
   }
   return null;
 }
 
 function saveClinicConfig(config) {
+  fs.mkdirSync(path.dirname(CLINIC_CONFIG_FILE), { recursive: true });
   fs.writeFileSync(CLINIC_CONFIG_FILE, JSON.stringify(config, null, 2), 'utf8');
 }
 
@@ -518,13 +591,19 @@ function injectTemplateVars(html) {
 
 function appointmentsToCsv(appointments) {
   const headers = ['ID', 'Statut', 'Date', 'Heure', 'Service', 'Medecin', 'Nom', 'Telephone', 'Email', 'Notes', 'Note Admin', 'Cree le', 'Mis a jour le', 'Source'];
-  const csvVal = (v) => '"' + String(v || '').replace(/"/g, '""') + '"';
+  // Un texte saisi par un patient ne doit pas devenir une formule dans Excel.
+  const csvVal = (v) => {
+    const text = String(v || '');
+    const safe = /^[=+\-@\t\r]/.test(text) && !/^\+?[\d\s().-]+$/.test(text) ? `'${text}` : text;
+    return '"' + safe.replace(/"/g, '""') + '"';
+  };
   const rows = appointments.map((a) =>
-    [a.id, a.status, a.date, a.time, a.service, a.doctor,
+    [a.id, getStatusLabel(a.status), a.date, a.time, a.service, a.doctor,
      a.patientName, a.patientPhone, a.patientEmail, a.notes,
-     a.adminNote, a.createdAt, a.updatedAt, a.source].map(csvVal).join(',')
+     a.adminNote, a.createdAt, a.updatedAt, a.source].map(csvVal).join(';')
   );
-  return '﻿' + [headers.map(csvVal).join(','), ...rows].join('\r\n');
+  // Point-virgule: separateur attendu par Excel en francais.
+  return '\ufeff' + [headers.map(csvVal).join(';'), ...rows].join('\r\n');
 }
 
 // Le Burkina Faso vit en UTC+0 toute l'annee (Africa/Ouagadougou): les dates et heures
@@ -614,6 +693,79 @@ function getDayHours(config, dateValue) {
   const label = key ? sanitize(hours[key]) : '';
 
   return { dayName, label, range: parseHoursRange(label) };
+}
+
+// Plusieurs plages possibles: "08:00 - 12:00, 15:00 - 18:00".
+function parseHoursRanges(value) {
+  return sanitize(value).split(/[,;]|\bet\b/).map(parseHoursRange).filter(Boolean);
+}
+
+function isReadableHours(value) {
+  const parts = sanitize(value).split(/[,;]|\bet\b/);
+  return !sanitize(value) || /ferm|absent|repos/i.test(stripAccents(value)) || parts.every((part) => parseHoursRange(part));
+}
+
+// Vrai si le medecin ne consulte pas a cette date (et a cette heure). Sans planning
+// particulier, il suit les horaires de la clinique.
+function isDoctorUnavailable(config, doctor, dateValue, timeValue) {
+  const schedule = config && config.doctorSchedules && config.doctorSchedules[doctor];
+  if (!schedule || isUnassignedDoctor(doctor)) {
+    return false;
+  }
+
+  if ((schedule.absences || []).some((absence) => absence.from <= dateValue && dateValue <= absence.to)) {
+    return true;
+  }
+
+  const date = toDate(dateValue);
+  const days = schedule.days || {};
+  const key = Object.keys(days).find((name) => date && stripAccents(name) === WEEKDAY_NAMES[date.getUTCDay()]);
+  if (!key || !sanitize(days[key])) {
+    return false;
+  }
+
+  const start = timeToMinutes(timeValue);
+  return !parseHoursRanges(days[key]).some(
+    (range) => start >= range.open && start + SLOT_DURATION_MINUTES <= range.close
+  );
+}
+
+function normalizeDoctorSchedules(value, doctors) {
+  const errors = [];
+  const schedules = {};
+
+  for (const doctor of doctors) {
+    const source = value && typeof value === 'object' ? value[doctor] : null;
+    if (!source || isUnassignedDoctor(doctor)) {
+      continue;
+    }
+
+    const days = {};
+    for (const [day, hours] of Object.entries(source.days || {})) {
+      if (!WEEKDAY_NAMES.includes(stripAccents(day)) || !sanitize(hours)) continue;
+      if (!isReadableHours(hours)) {
+        errors.push(`Horaires illisibles pour ${doctor}, ${day}. Exemple: 08:00 - 12:00, 15:00 - 18:00`);
+      }
+      days[day] = sanitize(hours);
+    }
+
+    const absences = [];
+    for (const absence of Array.isArray(source.absences) ? source.absences : []) {
+      const from = sanitize(absence && absence.from);
+      const to = sanitize(absence && absence.to) || from;
+      if (!isValidDateString(from) || !isValidDateString(to) || to < from) {
+        errors.push(`Dates d absence invalides pour ${doctor}.`);
+        continue;
+      }
+      absences.push({ from, to, reason: sanitize(absence.reason).slice(0, 100) });
+    }
+
+    if (Object.keys(days).length || absences.length) {
+      schedules[doctor] = { days, absences: absences.sort((a, b) => a.from.localeCompare(b.from)) };
+    }
+  }
+
+  return { errors, schedules };
 }
 
 function getBookingWindowDays(config) {
@@ -783,6 +935,8 @@ function validateBookingRules(payload, config) {
         ? `La clinique recoit sur rendez-vous de ${label} ce jour-la. Merci de choisir un autre horaire.`
         : 'La clinique ne prend pas de rendez-vous ce jour-la. Merci de choisir une autre date.'
     );
+  } else if (isDoctorUnavailable(config, payload.doctor, payload.date, payload.time)) {
+    errors.push('Ce medecin ne consulte pas a cet horaire. Merci de choisir un autre creneau.');
   }
 
   return errors;
@@ -807,6 +961,8 @@ function buildAvailability(config, appointments, dateValue, doctor) {
       reason = 'closed';
     } else if (isPastSlot(dateValue, time)) {
       reason = 'past';
+    } else if (checkDoctor && isDoctorUnavailable(config, doctor, dateValue, time)) {
+      reason = 'doctor_off';
     } else if (checkDoctor && isDuplicateSlot(appointments, { doctor, date: dateValue, time })) {
       reason = 'taken';
     }
@@ -1001,7 +1157,7 @@ function isDuplicateSlot(appointments, nextAppointment, ignoredId = '') {
       return false;
     }
 
-    if (appointment.status === 'cancelled' || appointment.status === 'completed') {
+    if (!ACTIVE_STATUSES.includes(appointment.status)) {
       return false;
     }
 
@@ -1070,14 +1226,16 @@ function cleanupExpiredAdminSessions() {
   });
 }
 
-function createAdminSession(role) {
+function createAdminSession(role, actor, userId = null) {
   cleanupExpiredAdminSessions();
 
   const token = crypto.randomBytes(24).toString('hex');
   ADMIN_SESSIONS.set(token, {
     createdAt: Date.now(),
     expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
-    role: role === 'super_admin' ? 'super_admin' : 'admin'
+    role: role === 'super_admin' ? 'super_admin' : 'admin',
+    actor,
+    userId
   });
 
   return token;
@@ -1120,6 +1278,10 @@ function buildSessionCookie(token, maxAgeSeconds) {
     `Max-Age=${maxAgeSeconds}`
   ];
 
+  if (/^https:/i.test(PUBLIC_BASE_URL)) {
+    parts.push('Secure');
+  }
+
   return parts.join('; ');
 }
 
@@ -1137,6 +1299,25 @@ function getAdminSessionRole(request) {
   const session = ADMIN_SESSIONS.get(token);
   if (!session || session.expiresAt <= Date.now()) return null;
   return session.role || 'admin';
+}
+
+function getAdminActor(request) {
+  const session = ADMIN_SESSIONS.get(getAdminSessionToken(request));
+  return (session && session.actor) || 'Administrateur';
+}
+
+// Un compte desactive ou modifie perd immediatement ses connexions ouvertes.
+function closeUserSessions(userId) {
+  ADMIN_SESSIONS.forEach((session, token) => {
+    if (session.userId === userId) {
+      ADMIN_SESSIONS.delete(token);
+    }
+  });
+}
+
+function isSamePassword(left, right) {
+  const digest = (value) => crypto.createHash('sha256').update(value).digest();
+  return crypto.timingSafeEqual(digest(left), digest(right));
 }
 
 function requireAdminAuth(request, response) {
@@ -1217,9 +1398,10 @@ function escapeHtml(value) {
 function getStatusLabel(status) {
   const labels = {
     pending: 'En attente',
-    confirmed: 'Confirme',
-    completed: 'Termine',
-    cancelled: 'Annule'
+    confirmed: 'Confirmé',
+    completed: 'Terminé',
+    no_show: 'Absent',
+    cancelled: 'Annulé'
   };
 
   return labels[sanitize(status)] || sanitize(status) || 'Inconnu';
@@ -1433,7 +1615,8 @@ async function sendBrevoTransactionalEmail(emailPayload, eventName, appointment)
       'Content-Type': 'application/json; charset=utf-8',
       'api-key': BREVO_API_KEY
     },
-    body: JSON.stringify(requestBody)
+    body: JSON.stringify(requestBody),
+    signal: AbortSignal.timeout(OUTGOING_TIMEOUT_MS)
   });
 
   let payload = {};
@@ -1493,6 +1676,7 @@ function postWebhook(targetUrl, payload) {
     const request = client.request(
       {
         method: 'POST',
+        timeout: OUTGOING_TIMEOUT_MS,
         hostname: parsedUrl.hostname,
         port: parsedUrl.port || (parsedUrl.protocol === 'http:' ? 80 : 443),
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
@@ -1513,6 +1697,7 @@ function postWebhook(targetUrl, payload) {
       }
     );
 
+    request.on('timeout', () => request.destroy(new Error('Delai depasse')));
     request.on('error', reject);
     request.write(body);
     request.end();
@@ -1522,9 +1707,9 @@ function postWebhook(targetUrl, payload) {
 // Point unique de diffusion des notifications pour garder le comportement coherent
 // entre creation, modification et suppression.
 async function dispatchNotifications(eventName, appointment) {
-  const emailWebhookUrl = sanitize(process.env.EMAIL_WEBHOOK_URL);
-  const whatsappWebhookUrl = sanitize(process.env.WHATSAPP_WEBHOOK_URL);
-  const genericWebhookUrl = sanitize(process.env.NOTIFICATION_WEBHOOK_URL);
+  const emailWebhookUrl = DEMO_MODE ? '' : sanitize(process.env.EMAIL_WEBHOOK_URL);
+  const whatsappWebhookUrl = DEMO_MODE ? '' : sanitize(process.env.WHATSAPP_WEBHOOK_URL);
+  const genericWebhookUrl = DEMO_MODE ? '' : sanitize(process.env.NOTIFICATION_WEBHOOK_URL);
   const emailPayload = buildEmailNotificationPayload(eventName, appointment);
   const whatsappPayload = buildWhatsAppNotificationPayload(eventName, appointment);
   const genericPayload = {
@@ -1639,6 +1824,11 @@ async function dispatchNotifications(eventName, appointment) {
   }
 
   await Promise.allSettled(jobs);
+}
+
+// Les envois se font en arriere-plan: une messagerie lente ne doit pas faire attendre le patient.
+function notifyInBackground(eventName, appointment) {
+  dispatchNotifications(eventName, appointment).catch((error) => console.error('Notification:', error.message));
 }
 
 async function handleContactSubmission(request, response) {
@@ -1795,16 +1985,103 @@ async function handleCreateAppointment(request, response, { fromReception = fals
   }
 
   const appointment = createAppointmentRecord(payload, { status, adminNote });
-  appointments.push(appointment);
-  writeAppointments(sortAppointments(appointments));
-
-  await dispatchNotifications('appointment.created', appointment);
+  saveAppointment(appointment);
+  recordEvent(
+    appointment.id,
+    fromReception ? getAdminActor(request) : 'Patient',
+    fromReception ? "Rendez-vous saisi par l'accueil" : 'Demande faite sur le site'
+  );
+  notifyInBackground('appointment.created', appointment);
 
   sendJson(response, 201, {
     appointment: toPublicAppointment(appointment),
     accessToken: appointment.accessToken,
     confirmationUrl: buildConfirmationPath(appointment)
   });
+}
+
+// Resume lisible d'une modification pour l'historique. Le texte de la note n'y est pas recopie.
+function describeChanges(before, after) {
+  const changes = [];
+  if (before.status !== after.status) {
+    changes.push(`Statut : ${getStatusLabel(before.status)} → ${getStatusLabel(after.status)}`);
+  }
+  if (before.date !== after.date || before.time !== after.time) {
+    changes.push(`Créneau : ${before.date} ${before.time} → ${after.date} ${after.time}`);
+  }
+  if (before.doctor !== after.doctor) {
+    changes.push(`Médecin : ${before.doctor} → ${after.doctor}`);
+  }
+  if (before.service !== after.service) {
+    changes.push(`Service : ${before.service} → ${after.service}`);
+  }
+  if (before.adminNote !== after.adminNote) {
+    changes.push('Note interne modifiée');
+  }
+  return changes;
+}
+
+// Annulation ou deplacement par le patient, depuis sa page de confirmation.
+async function handlePatientAction(request, response, appointmentId, action) {
+  let body;
+
+  try {
+    body = await readBody(request);
+  } catch (error) {
+    sendJson(response, 400, { error: 'Corps JSON invalide.' });
+    return;
+  }
+
+  const appointments = readAppointments();
+  const current = getAppointmentById(appointments, appointmentId);
+  if (!current || !isValidAccessToken(current, body.token)) {
+    sendJson(response, 404, { error: 'Rendez-vous introuvable.' });
+    return;
+  }
+
+  if (!ACTIVE_STATUSES.includes(current.status) || isPastSlot(current.date, current.time)) {
+    sendJson(response, 422, { error: 'Ce rendez-vous ne peut plus etre modifie en ligne. Merci d appeler la clinique.' });
+    return;
+  }
+
+  const next = { ...current, updatedAt: new Date().toISOString() };
+
+  if (action === 'cancel') {
+    next.status = 'cancelled';
+  } else {
+    next.date = sanitize(body.date);
+    next.time = sanitize(body.time);
+    next.status = 'pending';
+    next.reminderAt = '';
+
+    if (next.date === current.date && next.time === current.time) {
+      sendJson(response, 422, { error: 'Choisissez un creneau different.' });
+      return;
+    }
+
+    let errors = validateAppointmentPayload(next);
+    if (!errors.length) {
+      errors = validateBookingRules(next, getClinicConfig());
+    }
+    if (errors.length) {
+      sendJson(response, 422, { error: errors[0], details: errors });
+      return;
+    }
+    if (isDuplicateSlot(appointments, next, current.id)) {
+      sendJson(response, 409, { error: 'Ce creneau vient d etre reserve. Merci de choisir un autre horaire.' });
+      return;
+    }
+  }
+
+  saveAppointment(next);
+  recordEvent(
+    current.id,
+    'Patient',
+    action === 'cancel' ? 'Annulation en ligne' : 'Déplacement en ligne',
+    describeChanges(current, next).join(' ; ')
+  );
+  notifyInBackground('appointment.updated', next);
+  sendJson(response, 200, { appointment: toPublicAppointment(next) });
 }
 
 // Mise a jour admin d'un rendez-vous existant.
@@ -1845,8 +2122,7 @@ async function handleUpdateAppointment(request, response, appointmentId) {
     updatedAt: new Date().toISOString()
   };
 
-  const allowedStatuses = ['pending', 'confirmed', 'completed', 'cancelled'];
-  if (!allowedStatuses.includes(nextAppointment.status)) {
+  if (!APPOINTMENT_STATUSES.includes(nextAppointment.status)) {
     sendJson(response, 422, { error: 'Statut invalide.' });
     return;
   }
@@ -1875,14 +2151,21 @@ async function handleUpdateAppointment(request, response, appointmentId) {
   const timeChanged =
     nextAppointment.date !== currentAppointment.date ||
     nextAppointment.time !== currentAppointment.time ||
-    (['cancelled', 'completed'].includes(currentAppointment.status) &&
-      ['pending', 'confirmed'].includes(nextAppointment.status));
+    (!ACTIVE_STATUSES.includes(currentAppointment.status) && ACTIVE_STATUSES.includes(nextAppointment.status));
   // Attribuer un medecin a un rendez-vous deja commence reste possible.
   const slotChanged = timeChanged || nextAppointment.doctor !== currentAppointment.doctor;
-  const isActive = ['pending', 'confirmed'].includes(nextAppointment.status);
+  const isActive = ACTIVE_STATUSES.includes(nextAppointment.status);
 
   if (isActive && timeChanged && isPastSlot(nextAppointment.date, nextAppointment.time)) {
     sendJson(response, 422, { error: 'Le creneau choisi est deja passe.' });
+    return;
+  }
+
+  if (
+    isActive && slotChanged &&
+    isDoctorUnavailable(getClinicConfig(), nextAppointment.doctor, nextAppointment.date, nextAppointment.time)
+  ) {
+    sendJson(response, 422, { error: 'Ce medecin ne consulte pas a cet horaire (voir son planning dans Parametres).' });
     return;
   }
 
@@ -1893,18 +2176,23 @@ async function handleUpdateAppointment(request, response, appointmentId) {
     return;
   }
 
-  const updatedAppointments = appointments.map((appointment) =>
-    appointment.id === currentAppointment.id ? nextAppointment : appointment
-  );
+  // Un rendez-vous deplace doit etre rappele a nouveau.
+  if (nextAppointment.date !== currentAppointment.date || nextAppointment.time !== currentAppointment.time) {
+    nextAppointment.reminderAt = '';
+  }
 
-  writeAppointments(sortAppointments(updatedAppointments));
-  await dispatchNotifications('appointment.updated', nextAppointment);
+  const changes = describeChanges(currentAppointment, nextAppointment);
+  if (changes.length) {
+    saveAppointment(nextAppointment);
+    recordEvent(currentAppointment.id, getAdminActor(request), 'Modification', changes.join(' ; '));
+    notifyInBackground('appointment.updated', nextAppointment);
+  }
 
   sendJson(response, 200, { appointment: nextAppointment });
 }
 
 // Suppression reservee aux dossiers clos pour eviter la perte de demandes actives.
-async function handleDeleteAppointment(response, appointmentId) {
+async function handleDeleteAppointment(request, response, appointmentId) {
   const appointments = readAppointments();
   const currentAppointment = getAppointmentById(appointments, appointmentId);
 
@@ -1913,15 +2201,15 @@ async function handleDeleteAppointment(response, appointmentId) {
     return;
   }
 
-  if (!['completed', 'cancelled'].includes(currentAppointment.status)) {
+  if (ACTIVE_STATUSES.includes(currentAppointment.status)) {
     sendJson(response, 422, {
-      error: 'Seuls les rendez-vous termines ou annules peuvent etre supprimes.'
+      error: 'Seuls les rendez-vous termines, absents ou annules peuvent etre supprimes.'
     });
     return;
   }
 
-  const remainingAppointments = appointments.filter((appointment) => appointment.id !== currentAppointment.id);
-  writeAppointments(sortAppointments(remainingAppointments));
+  APPOINTMENTS_DB_STATEMENTS.deleteOne.run(currentAppointment.id);
+  recordEvent(currentAppointment.id, getAdminActor(request), 'Suppression');
   appendNotificationLog('admin', 'appointment.deleted', currentAppointment, {
     deleted: true
   });
@@ -1936,6 +2224,8 @@ function filterAppointments(appointments, searchParams) {
   const status = sanitize(searchParams.get('status'));
   const doctor = sanitize(searchParams.get('doctor'));
   const date = sanitize(searchParams.get('date'));
+  const query = stripAccents(searchParams.get('q'));
+  const queryDigits = query.replace(/[^\d]/g, '');
 
   return appointments.filter((appointment) => {
     if (status && appointment.status !== status) {
@@ -1950,13 +2240,22 @@ function filterAppointments(appointments, searchParams) {
       return false;
     }
 
+    // Recherche par nom, telephone ou numero de rendez-vous.
+    if (query) {
+      const inText = stripAccents(`${appointment.patientName} ${appointment.id}`).includes(query);
+      const inPhone = queryDigits.length >= 4 && toInternationalPhoneDigits(appointment.patientPhone).includes(queryDigits);
+      if (!inText && !inPhone) {
+        return false;
+      }
+    }
+
     return true;
   });
 }
 
 // Compteurs calcules sur tous les rendez-vous, quels que soient les filtres affiches.
 function countAppointmentsByStatus(appointments) {
-  const counts = { total: appointments.length, pending: 0, confirmed: 0, completed: 0, cancelled: 0 };
+  const counts = { total: appointments.length, pending: 0, confirmed: 0, completed: 0, no_show: 0, cancelled: 0 };
   for (const appointment of appointments) {
     if (counts[appointment.status] !== undefined && appointment.status !== 'total') {
       counts[appointment.status] += 1;
@@ -1979,7 +2278,8 @@ async function handleApi(request, response, requestUrl) {
   }
 
   if (request.method === 'GET' && pathname === '/api/config') {
-    const config = getClinicConfig();
+    // Le planning detaille (absences, motifs) reste interne.
+    const { doctorSchedules, ...config } = getClinicConfig();
     sendJson(response, 200, {
       config: {
         ...config,
@@ -2014,7 +2314,8 @@ async function handleApi(request, response, requestUrl) {
     const authenticated = hasValidAdminSession(request);
     sendJson(response, 200, {
       authenticated,
-      role: authenticated ? getAdminSessionRole(request) : null
+      role: authenticated ? getAdminSessionRole(request) : null,
+      name: authenticated ? getAdminActor(request) : null
     });
     return true;
   }
@@ -2031,26 +2332,41 @@ async function handleApi(request, response, requestUrl) {
       return true;
     }
 
-    const password = sanitize(body.password);
+    const username = sanitize(body.username);
+    const password = sanitize(body.password).slice(0, 200);
+    let account = null;
 
-    const isSuperAdmin = SUPER_ADMIN_PASSWORD && password === SUPER_ADMIN_PASSWORD;
-    const isAdmin = password === ADMIN_PASSWORD;
+    if (username && password) {
+      ensureDataStore();
+      account = ACCOUNTS.authenticate(username, password);
+    } else if (password && SUPER_ADMIN_PASSWORD && isSamePassword(password, SUPER_ADMIN_PASSWORD)) {
+      account = { role: 'super_admin', displayName: 'Super Administrateur', id: null };
+    } else if (password && isSamePassword(password, ADMIN_PASSWORD)) {
+      account = { role: 'admin', displayName: 'Administrateur', id: null };
+    }
 
-    if (!password || (!isAdmin && !isSuperAdmin)) {
+    if (!account) {
       sendJson(response, 401, {
-        error: 'Mot de passe administrateur invalide.'
+        error: username ? 'Identifiant ou mot de passe invalide.' : 'Mot de passe administrateur invalide.'
       });
       return true;
     }
 
-    const role = isSuperAdmin ? 'super_admin' : 'admin';
-    const token = createAdminSession(role);
+    // Seuls les echecs comptent dans la limite de tentatives.
+    const attempts = _rateLimits.get(`login|${getClientIp(request)}`);
+    if (attempts) {
+      attempts.count = Math.max(0, attempts.count - 1);
+    }
+
+    const role = account.role;
+    const token = createAdminSession(role, account.displayName, account.id);
     sendJson(
       response,
       200,
       {
         authenticated: true,
-        role
+        role,
+        name: account.displayName
       },
       {
         'Set-Cookie': buildSessionCookie(token, Math.floor(ADMIN_SESSION_TTL_MS / 1000))
@@ -2118,7 +2434,19 @@ async function handleApi(request, response, requestUrl) {
     const appointments = sortAppointments(
       readAppointments().filter((appointment) => appointment.date >= from && appointment.date <= to)
     );
-    sendJson(response, 200, { from, to, today: getClinicToday(), appointments });
+    const config = getClinicConfig();
+    const unavailable = [];
+    for (const doctor of Object.keys(config.doctorSchedules || {})) {
+      for (let date = from; date <= to; date = addDaysToDateString(date, 1)) {
+        for (let minutes = 0; minutes < 24 * 60; minutes += SLOT_DURATION_MINUTES) {
+          const time = `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+          if (isDoctorUnavailable(config, doctor, date, time)) {
+            unavailable.push(`${doctor}|${date}|${time}`);
+          }
+        }
+      }
+    }
+    sendJson(response, 200, { from, to, today: getClinicToday(), appointments, unavailable });
     return true;
   }
 
@@ -2142,6 +2470,95 @@ async function handleApi(request, response, requestUrl) {
     return true;
   }
 
+  const adminDetailMatch = pathname.match(/^\/api\/admin\/appointments\/([^/]+)\/(history|reminder)$/);
+  if (adminDetailMatch) {
+    if (!requireAdminAuth(request, response)) return true;
+    const appointments = readAppointments();
+    const appointment = getAppointmentById(appointments, decodeURIComponent(adminDetailMatch[1]));
+    if (!appointment) {
+      sendJson(response, 404, { error: 'Rendez-vous introuvable.' });
+      return true;
+    }
+
+    // Historique du rendez-vous et autres rendez-vous du meme numero de telephone.
+    if (request.method === 'GET' && adminDetailMatch[2] === 'history') {
+      const phone = toInternationalPhoneDigits(appointment.patientPhone);
+      sendJson(response, 200, {
+        events: APPOINTMENTS_DB_STATEMENTS.selectEvents.all(appointment.id),
+        others: appointments
+          .filter((other) => other.id !== appointment.id && toInternationalPhoneDigits(other.patientPhone) === phone)
+          .reverse()
+          .map(({ id, date, time, service, doctor, status, patientName }) => ({ id, date, time, service, doctor, status, patientName }))
+      });
+      return true;
+    }
+
+    // Le site ouvre WhatsApp mais ne sait pas si le message est parti: on note l'ouverture.
+    if (request.method === 'POST' && adminDetailMatch[2] === 'reminder') {
+      const updated = { ...appointment, reminderAt: new Date().toISOString() };
+      saveAppointment(updated);
+      recordEvent(appointment.id, getAdminActor(request), 'Rappel WhatsApp ouvert');
+      sendJson(response, 200, { appointment: updated });
+      return true;
+    }
+  }
+
+  // Comptes des employes: reserves au super administrateur.
+  const userMatch = pathname.match(/^\/api\/admin\/users(?:\/(\d+))?$/);
+  if (userMatch) {
+    if (!requireSuperAdminAuth(request, response)) return true;
+    ensureDataStore();
+
+    if (request.method === 'GET' && !userMatch[1]) {
+      sendJson(response, 200, { users: ACCOUNTS.list() });
+      return true;
+    }
+
+    if ((request.method === 'POST' && !userMatch[1]) || (request.method === 'PATCH' && userMatch[1])) {
+      let body;
+      try { body = await readBody(request); } catch (error) {
+        sendJson(response, 400, { error: 'Corps JSON invalide.' });
+        return true;
+      }
+
+      try {
+        if (request.method === 'POST') {
+          const user = ACCOUNTS.create({
+            username: sanitize(body.username),
+            displayName: sanitize(body.displayName),
+            password: sanitize(body.password),
+            role: sanitize(body.role) || 'admin'
+          });
+          sendJson(response, 201, { user });
+          return true;
+        }
+
+        const userId = Number(userMatch[1]);
+        const user = ACCOUNTS.update(userId, {
+          active: body.active === undefined ? undefined : Boolean(body.active),
+          role: body.role === undefined ? undefined : sanitize(body.role),
+          password: body.password === undefined ? undefined : sanitize(body.password)
+        });
+        if (!user) {
+          sendJson(response, 404, { error: 'Compte introuvable.' });
+          return true;
+        }
+        closeUserSessions(userId);
+        sendJson(response, 200, { user });
+      } catch (error) {
+        if (!(error instanceof AccountError)) throw error;
+        sendJson(response, 422, { error: error.message });
+      }
+      return true;
+    }
+  }
+
+  const patientActionMatch = pathname.match(/^\/api\/appointments\/([^/]+)\/(cancel|reschedule)$/);
+  if (patientActionMatch && request.method === 'POST') {
+    await handlePatientAction(request, response, decodeURIComponent(patientActionMatch[1]), patientActionMatch[2]);
+    return true;
+  }
+
   const adminAppointmentMatch = pathname.match(/^\/api\/admin\/appointments\/([^/]+)$/);
   if (adminAppointmentMatch) {
     if (!requireAdminAuth(request, response)) {
@@ -2156,7 +2573,7 @@ async function handleApi(request, response, requestUrl) {
     }
 
     if (request.method === 'DELETE') {
-      await handleDeleteAppointment(response, appointmentId);
+      await handleDeleteAppointment(request, response, appointmentId);
       return true;
     }
   }
@@ -2181,7 +2598,10 @@ async function handleApi(request, response, requestUrl) {
 
   if (request.method === 'GET' && pathname === '/api/admin/config') {
     if (!requireAdminAuth(request, response)) return true;
-    sendJson(response, 200, { config: getClinicConfig() });
+    const config = getClinicConfig();
+    sendJson(response, 200, {
+      config: { ...config, bookingWindowDays: getBookingWindowDays(config), publicBaseUrl: PUBLIC_BASE_URL.replace(/\/+$/, '') }
+    });
     return true;
   }
 
@@ -2204,37 +2624,78 @@ async function handleApi(request, response, requestUrl) {
       sendJson(response, 422, { error: 'timeSlots doit être un tableau.' });
       return true;
     }
+    const badDay = Object.entries(body.hours || {}).find(([, hours]) => !isReadableHours(hours) || /[,;]/.test(hours));
+    if (badDay) {
+      sendJson(response, 422, { error: `Horaires illisibles pour ${badDay[0]}. Exemple: 07:00 - 20:00, ou Fermé.` });
+      return true;
+    }
     const current = getClinicConfig();
+    const nextDoctors = body.doctors !== undefined ? body.doctors.map(sanitize).filter(Boolean) : current.doctors;
+    const planning = normalizeDoctorSchedules(
+      body.doctorSchedules !== undefined ? body.doctorSchedules : current.doctorSchedules,
+      nextDoctors
+    );
+    if (planning.errors.length) {
+      sendJson(response, 422, { error: planning.errors[0], details: planning.errors });
+      return true;
+    }
     const next = {
       clinic: Object.assign({}, current.clinic, body.clinic || {}),
       hours: Object.assign({}, current.hours, body.hours || {}),
       services: body.services !== undefined ? body.services.map(sanitize).filter(Boolean) : current.services,
-      doctors: body.doctors !== undefined ? body.doctors.map(sanitize).filter(Boolean) : current.doctors,
+      doctors: nextDoctors,
+      doctorSchedules: planning.schedules,
       timeSlots: body.timeSlots !== undefined ? body.timeSlots.map(sanitize).filter(isValidTime) : current.timeSlots,
       bookingWindowDays: body.bookingWindowDays !== undefined
         ? Math.min(365, Math.max(1, Math.floor(Number(body.bookingWindowDays)) || DEFAULT_BOOKING_WINDOW_DAYS))
         : getBookingWindowDays(current)
     };
     saveClinicConfig(next);
-    sendJson(response, 200, { saved: true, config: next });
+    // Rendez-vous a venir qui tombent maintenant sur une absence: a deplacer par l'accueil.
+    const conflicts = readAppointments().filter(
+      (appointment) =>
+        ACTIVE_STATUSES.includes(appointment.status) &&
+        !isPastSlot(appointment.date, appointment.time) &&
+        isDoctorUnavailable(next, appointment.doctor, appointment.date, appointment.time)
+    );
+    sendJson(response, 200, {
+      saved: true,
+      config: next,
+      conflicts: conflicts.map(({ id, date, time, doctor, patientName }) => ({ id, date, time, doctor, patientName }))
+    });
     return true;
   }
 
   if (request.method === 'GET' && pathname === '/api/admin/stats') {
     if (!requireAdminAuth(request, response)) return true;
-    const all = readAppointments();
-    const thisMonth = new Date().toISOString().slice(0, 7);
-    const byStatus = { pending: 0, confirmed: 0, completed: 0, cancelled: 0 };
-    const byDoctor = {};
-    const byService = {};
-    let thisMonthCount = 0;
-    for (const a of all) {
-      if (byStatus[a.status] !== undefined) byStatus[a.status]++;
-      byDoctor[a.doctor] = (byDoctor[a.doctor] || 0) + 1;
-      byService[a.service] = (byService[a.service] || 0) + 1;
-      if (a.date && a.date.startsWith(thisMonth)) thisMonthCount++;
+    const from = sanitize(requestUrl.searchParams.get('from'));
+    const to = sanitize(requestUrl.searchParams.get('to'));
+    if ((from && !isValidDateString(from)) || (to && !isValidDateString(to))) {
+      sendJson(response, 422, { error: 'Periode invalide.' });
+      return true;
     }
-    sendJson(response, 200, { total: all.length, thisMonth: thisMonthCount, byStatus, byDoctor, byService });
+    const everything = readAppointments();
+    const all = everything.filter((a) => (!from || a.date >= from) && (!to || a.date <= to));
+    const thisMonth = getClinicToday().slice(0, 7);
+    const count = (key) => all.reduce((totals, a) => {
+      const label = key(a);
+      totals[label] = (totals[label] || 0) + 1;
+      return totals;
+    }, {});
+    const { total, ...byStatus } = countAppointmentsByStatus(all);
+    const seen = byStatus.completed + byStatus.no_show;
+    sendJson(response, 200, {
+      total,
+      thisMonth: everything.filter((a) => a.date.startsWith(thisMonth)).length,
+      byStatus,
+      // Part des patients absents parmi les rendez-vous termines ou manques.
+      noShowRate: seen ? Math.round((byStatus.no_show / seen) * 100) : null,
+      byDoctor: count((a) => a.doctor),
+      byService: count((a) => a.service),
+      byHour: count((a) => `${a.time.slice(0, 2)}h`),
+      byWeekday: count((a) => WEEKDAY_NAMES[toDate(a.date).getUTCDay()]),
+      bySource: count((a) => (a.source === 'accueil' ? 'Accueil' : 'Site'))
+    });
     return true;
   }
 
@@ -2256,10 +2717,7 @@ async function handleApi(request, response, requestUrl) {
   if (request.method === 'POST' && pathname === '/api/admin/backup') {
     if (!requireAdminAuth(request, response)) return true;
     try {
-      if (!fs.existsSync(BACKUPS_DIR)) fs.mkdirSync(BACKUPS_DIR, { recursive: true });
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const backupPath = path.join(BACKUPS_DIR, 'appointments-' + timestamp + '.db');
-      fs.copyFileSync(APPOINTMENTS_DB_FILE, backupPath);
+      const backupPath = createDatabaseBackup('appointments');
       const stat = fs.statSync(backupPath);
       sendJson(response, 200, { backedUp: true, file: path.basename(backupPath), sizeKo: Math.round(stat.size / 1024) });
     } catch (error) {
@@ -2417,7 +2875,14 @@ function createAppServer() {
 
       serveStaticFile(requestUrl, response);
     } catch (error) {
-      sendJson(response, 500, { error: 'Erreur interne du serveur.', details: error.message });
+      if (error instanceof URIError) {
+        sendJson(response, 400, { error: 'Adresse invalide.' });
+        return;
+      }
+      console.error('Erreur interne:', error);
+      if (!response.headersSent) {
+        sendJson(response, 500, { error: 'Erreur interne du serveur.' });
+      }
     }
   });
 }
@@ -2440,6 +2905,8 @@ function startServer(host = HOST, port = PORT) {
 
   server.listen(port, host, () => {
     ensureDataStore();
+    runDailyBackup();
+    setInterval(runDailyBackup, 60 * 60 * 1000).unref();
     console.log(`Clinique Mamou server running at http://${host}:${port}`);
     if (USES_TEMPORARY_ADMIN_PASSWORD) {
       console.log('');
@@ -2455,6 +2922,8 @@ module.exports = {
   createAppServer,
   closeDataStore,
   ensureDataStore,
+  recordEvent,
+  saveAppointment,
   startServer
 };
 

@@ -71,6 +71,15 @@
     .ev-pending   { background: #fff3d6; border-color: #f6a609; }
     .ev-confirmed { background: #dcf3e2; border-color: #28a745; }
     .ev-completed { background: #e9ecef; border-color: #6c757d; }
+    .ev-no_show   { background: #f0e4f6; border-color: #8e44ad; }
+    .stat-bar { display: grid; grid-template-columns: minmax(90px, 40%) 1fr 36px; gap: 8px; align-items: center; margin-bottom: 6px; font-size: .92rem; }
+    .stat-bar i { display: block; height: 14px; border-radius: 4px; background: #223a66; }
+    .stat-bar b { text-align: right; }
+    .reminder-row { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; border-top: 1px solid #e6eaf2; padding: 12px 0; }
+    #schedules-editor details { border: 1px solid #dfe5ef; border-radius: 10px; padding: 12px 16px; margin-bottom: 10px; }
+    #schedules-editor summary, #modal-history summary { cursor: pointer; font-weight: 600; color: #223a66; }
+    .absence-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+    .absence-row .form-control { width: auto; flex: 1 1 140px; }
     .ev-cancelled { background: #fbe3e5; border-color: #dc3545; text-decoration: line-through; }
     #admin-tabs { border-bottom: 2px solid #dee2e6; }
   </style>
@@ -109,11 +118,16 @@
         <div class="row align-items-center">
           <div class="col-lg-7 mb-4 mb-lg-0">
             <h3 class="mb-2">Connexion administrateur</h3>
-            <p class="mb-0 admin-muted">Saisissez le mot de passe admin pour gérer la clinique.</p>
+            <p class="mb-0 admin-muted">Connectez-vous avec votre compte pour gérer la clinique.</p>
           </div>
           <div class="col-lg-5">
             <div id="admin-auth-feedback" class="alert" style="display:none;" role="alert"></div>
             <form id="admin-login-form">
+              <div class="form-group mb-3">
+                <label for="admin-username" class="font-weight-bold">Identifiant</label>
+                <input id="admin-username" name="username" type="text" class="form-control" autocomplete="username" autocapitalize="none" aria-describedby="admin-username-help">
+                <small id="admin-username-help" class="form-text text-muted">Laissez vide pour utiliser le mot de passe général.</small>
+              </div>
               <div class="form-group mb-3">
                 <label for="admin-password" class="font-weight-bold">Mot de passe</label>
                 <input id="admin-password" name="password" type="password" class="form-control" autocomplete="current-password" required>
@@ -141,6 +155,11 @@
               <i class="icofont-ui-calendar mr-1"></i> Agenda
             </a>
           </li>
+          <li class="nav-item">
+            <a class="nav-link" id="tab-reminders-link" data-toggle="tab" href="#tab-reminders" role="tab">
+              <i class="icofont-bell-alt mr-1"></i> Rappels
+            </a>
+          </li>
           <li class="nav-item" id="tab-settings-li">
             <a class="nav-link" id="tab-settings-link" data-toggle="tab" href="#tab-settings" role="tab">
               <i class="icofont-settings mr-1"></i> Paramètres
@@ -161,6 +180,10 @@
 
             <!-- Filtres -->
             <div class="admin-card">
+              <div class="form-group">
+                <label for="search-filter" class="font-weight-bold">Rechercher un patient</label>
+                <input id="search-filter" type="search" class="form-control" placeholder="Nom, téléphone ou numéro de rendez-vous" autocomplete="off">
+              </div>
               <div class="row align-items-end">
                 <div class="col-lg-3 mb-3 mb-lg-0">
                   <label for="status-filter" class="font-weight-bold">Statut</label>
@@ -169,6 +192,7 @@
                     <option value="pending">En attente</option>
                     <option value="confirmed">Confirmés</option>
                     <option value="completed">Terminés</option>
+                    <option value="no_show">Absents</option>
                     <option value="cancelled">Annulés</option>
                   </select>
                 </div>
@@ -212,8 +236,8 @@
               </div>
               <div class="col-lg-3 col-md-6 mb-4">
                 <div class="admin-card admin-stat stat-done mb-0">
-                  <p class="text-uppercase mb-1 admin-muted">Terminés / Annulés</p>
-                  <h2 class="mb-0"><span id="stat-completed">0</span> / <span id="stat-cancelled">0</span></h2>
+                  <p class="text-uppercase mb-1 admin-muted">Terminés / Absents / Annulés</p>
+                  <h2 class="mb-0"><span id="stat-completed">0</span> / <span id="stat-no_show">0</span> / <span id="stat-cancelled">0</span></h2>
                 </div>
               </div>
             </div>
@@ -292,11 +316,27 @@
                 <span><i style="background:#f6a609"></i>En attente</span>
                 <span><i style="background:#28a745"></i>Confirmé</span>
                 <span><i style="background:#6c757d"></i>Terminé</span>
+                <span><i style="background:#8e44ad"></i>Absent</span>
                 <span><i style="background:#dc3545"></i>Annulé</span>
                 <label class="mb-0"><input id="agenda-show-cancelled" type="checkbox"> Afficher les annulés</label>
               </div>
             </div>
           </div><!-- /tab-agenda -->
+
+          <!-- ══════════ ONGLET RAPPELS ══════════ -->
+          <div class="tab-pane fade" id="tab-reminders" role="tabpanel">
+            <div class="admin-card">
+              <div class="agenda-toolbar">
+                <div>
+                  <label for="reminders-date" class="mb-0 font-weight-bold">Rendez-vous du</label>
+                  <input id="reminders-date" type="date" class="form-control">
+                </div>
+                <strong id="reminders-count" aria-live="polite"></strong>
+              </div>
+              <p class="admin-muted">Chaque bouton ouvre WhatsApp avec le rappel déjà rédigé. Il reste à appuyer sur Envoyer dans WhatsApp.</p>
+              <div id="reminders-list"></div>
+            </div>
+          </div><!-- /tab-reminders -->
 
           <!-- ══════════ ONGLET PARAMÈTRES ══════════ -->
           <div class="tab-pane fade" id="tab-settings" role="tabpanel">
@@ -375,6 +415,13 @@
               </button>
             </div>
 
+            <!-- Planning des médecins -->
+            <div class="admin-card">
+              <h4 class="settings-section-title"><i class="icofont-calendar mr-2"></i>Planning des médecins</h4>
+              <p class="admin-muted mb-3">Une case vide suit les horaires de la clinique. Exemples : « 08:00 - 12:00, 15:00 - 18:00 » ou « Absent ». Pour un nouveau médecin, enregistrez d'abord la liste ci-dessus.</p>
+              <div id="schedules-editor"></div>
+            </div>
+
             <!-- Services -->
             <div class="admin-card">
               <h4 class="settings-section-title"><i class="icofont-stethoscope-alt mr-2"></i>Services proposés</h4>
@@ -389,6 +436,21 @@
               <button id="save-settings-btn" class="btn btn-main btn-round-full" type="button">
                 Enregistrer les paramètres <i class="icofont-check ml-2"></i>
               </button>
+            </div>
+
+            <!-- Comptes des employés -->
+            <div class="admin-card mt-4">
+              <h4 class="settings-section-title"><i class="icofont-users mr-2"></i>Comptes des employés</h4>
+              <p class="admin-muted mb-3">Avec un compte par personne, l'historique indique qui a modifié chaque rendez-vous.</p>
+              <div id="users-feedback" class="alert" style="display:none;" role="alert"></div>
+              <div id="users-list" class="table-responsive mb-4"></div>
+              <form id="user-form" class="row align-items-end" autocomplete="off">
+                <div class="col-lg-3 col-md-6 form-group"><label for="user-name">Nom</label><input id="user-name" class="form-control" maxlength="80"></div>
+                <div class="col-lg-3 col-md-6 form-group"><label for="user-login">Identifiant</label><input id="user-login" class="form-control" maxlength="30" autocapitalize="none" autocomplete="off"></div>
+                <div class="col-lg-3 col-md-6 form-group"><label for="user-password">Mot de passe (8 caractères min.)</label><input id="user-password" type="password" class="form-control" autocomplete="new-password"></div>
+                <div class="col-lg-3 col-md-6 form-group"><label for="user-role">Rôle</label><select id="user-role" class="form-control"><option value="admin">Accueil</option><option value="super_admin">Super Admin</option></select></div>
+                <div class="col-12"><button class="agenda-btn primary" type="submit">Créer le compte</button></div>
+              </form>
             </div>
           </div><!-- /tab-settings -->
 
@@ -412,7 +474,7 @@
                 <div class="col-lg-4 mb-3">
                   <div class="border rounded p-3 h-100">
                     <h5 class="mb-2"><i class="icofont-database text-success mr-2"></i>Sauvegarde base de données</h5>
-                    <p class="admin-muted mb-3">Crée une copie de sécurité de la base SQLite dans le dossier <code>data/backups/</code>.</p>
+                    <p class="admin-muted mb-3">Une copie est faite chaque jour, à garder aussi hors de cet ordinateur. Vous pouvez en lancer une maintenant.</p>
                     <button id="backup-db-btn" class="btn btn-main btn-round-full btn-sm" type="button">
                       Lancer la sauvegarde <i class="icofont-database ml-1"></i>
                     </button>
@@ -421,7 +483,7 @@
                 <div class="col-lg-4 mb-3">
                   <div class="border rounded p-3 h-100">
                     <h5 class="mb-2"><i class="icofont-chart-bar-graph text-warning mr-2"></i>Statistiques détaillées</h5>
-                    <p class="admin-muted mb-3">Vue synthétique de l'activité: rendez-vous par médecin, par service, ce mois-ci.</p>
+                    <p class="admin-muted mb-3">Vue synthétique de l'activité: rendez-vous taux d'absence, heures chargées, par médecin et par service.</p>
                     <button id="load-stats-btn" class="btn btn-main btn-round-full btn-sm" type="button">
                       Charger les statistiques <i class="icofont-chart-bar-graph ml-1"></i>
                     </button>
@@ -433,6 +495,15 @@
             <!-- Statistiques détaillées -->
             <div id="stats-panel" class="admin-card" style="display:none;">
               <h4 class="settings-section-title"><i class="icofont-chart-bar-graph mr-2"></i>Statistiques d'activité</h4>
+              <div class="form-group" style="max-width:280px;">
+                <label for="stats-period">Période</label>
+                <select id="stats-period" class="form-control">
+                  <option value="all">Tous les rendez-vous</option>
+                  <option value="month">Ce mois-ci</option>
+                  <option value="30">30 derniers jours</option>
+                  <option value="90">90 derniers jours</option>
+                </select>
+              </div>
               <div id="stats-content"></div>
             </div>
 
@@ -496,6 +567,7 @@
               <a id="modal-tel-link" class="agenda-btn d-inline-flex align-items-center">Appeler</a>
             </div>
           </div>
+          <div id="modal-history" class="border-top mt-3 pt-3"></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="agenda-btn" data-dismiss="modal">Fermer</button>
@@ -509,5 +581,6 @@
   <script src="plugins/bootstrap/bootstrap.min.js"></script>
   <script src="js/admin-rendezvous.js"></script>
   <script src="js/admin-agenda.js"></script>
+  <script src="js/admin-extras.js"></script>
 </body>
 </html>

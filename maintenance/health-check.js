@@ -8,7 +8,9 @@ const path = require('path');
 const http = require('http');
 
 const ROOT_DIR = path.join(__dirname, '..');
-const DATA_DIR = path.join(ROOT_DIR, 'data');
+const DATA_DIR = process.env.APPOINTMENTS_DB_PATH
+  ? path.dirname(path.resolve(process.env.APPOINTMENTS_DB_PATH))
+  : path.join(ROOT_DIR, 'data');
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 
@@ -109,7 +111,8 @@ function countLogLines(filePath) {
   console.log('\n── Serveur ──────────────────────────────────────');
   await checkServer();
 
-  const configFile = path.join(ROOT_DIR, 'clinic-config.json');
+  const savedConfig = path.join(DATA_DIR, 'clinic-config.json');
+  const configFile = fs.existsSync(savedConfig) ? savedConfig : path.join(ROOT_DIR, 'clinic-config.json');
   if (fs.existsSync(configFile)) {
     try {
       const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));

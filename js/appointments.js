@@ -13,6 +13,7 @@
     pending: 'En attente de confirmation par la clinique',
     confirmed: 'Confirmé',
     completed: 'Terminé',
+    no_show: 'Absent',
     cancelled: 'Annulé'
   };
   var REASON_LABELS = {
@@ -458,6 +459,13 @@
     select.innerHTML = html;
   }
 
+  var DOCTOR_OFF_TEXT = 'Ce médecin ne consulte pas ce jour-là. Choisissez une autre date ou un autre médecin.';
+
+  function isDoctorOff(slots) {
+    var open = (slots || []).filter(function (slot) { return slot.reason !== 'closed' && slot.reason !== 'past'; });
+    return open.length > 0 && open.every(function (slot) { return slot.reason === 'doctor_off'; });
+  }
+
   // Interroge le serveur pour proposer uniquement les créneaux libres
   // de la date (et du médecin) choisis.
   async function refreshAvailability(form) {
@@ -509,7 +517,7 @@
       if (!freeSlots.length) {
         setTimeOptions(timeField, 'Plus de créneau libre ce jour-là', result.slots);
         if (hint) {
-          hint.textContent = 'Horaires ce jour : ' + result.hours + '. Tous les créneaux sont pris ou passés, merci de choisir une autre date.';
+          hint.textContent = isDoctorOff(result.slots) ? DOCTOR_OFF_TEXT : 'Horaires ce jour : ' + result.hours + '. Tous les créneaux sont pris ou passés, merci de choisir une autre date.';
         }
         return;
       }
@@ -660,6 +668,92 @@
     }
   }
 
+  // Déplacement ou annulation par le patient, tant que le rendez-vous est à venir.
+  function renderPatientActions(container, appointment, token) {
+    if (['pending', 'confirmed'].indexOf(appointment.status) === -1 || isPastSlot(appointment.date, appointment.time)) {
+      return;
+    }
+
+    var box = document.createElement('div');
+    box.className = 'mt-5 p-4 gray-bg text-left';
+    box.innerHTML =
+      '<h4 class="mb-2">Un empêchement ?</h4>' +
+      '<p class="mb-3">Déplacez ou annulez votre rendez-vous ici. La clinique verra le changement dans son agenda.</p>' +
+      '<div data-feedback class="alert alert-danger" style="display:none;" role="alert"></div>' +
+      '<div data-step="start">' +
+      '<button type="button" class="btn btn-main btn-round-full mr-2 mb-2" data-go="move">Déplacer</button>' +
+      '<button type="button" class="btn btn-main-2 btn-round-full mb-2" data-go="cancel">Annuler le rendez-vous</button></div>' +
+      '<div data-step="move" style="display:none;"><div class="row">' +
+      '<div class="col-md-6 form-group"><label for="move-date">Nouvelle date</label><input id="move-date" type="date" class="form-control"></div>' +
+      '<div class="col-md-6 form-group"><label for="move-time">Nouvelle heure</label><select id="move-time" class="form-control"><option value="">Choisissez d\'abord une date</option></select></div></div>' +
+      '<p class="text-muted">La clinique devra confirmer le nouveau créneau.</p>' +
+      '<button type="button" class="btn btn-main btn-round-full mr-2 mb-2" data-send="reschedule">Valider le nouveau créneau</button>' +
+      '<button type="button" class="btn btn-main-2 btn-round-full mb-2" data-go="start">Retour</button></div>' +
+      '<div data-step="cancel" style="display:none;"><p><strong>Annuler définitivement ce rendez-vous ?</strong> Le créneau sera proposé à un autre patient.</p>' +
+      '<button type="button" class="btn btn-main-2 btn-round-full mr-2 mb-2" data-send="cancel">Oui, annuler</button>' +
+      '<button type="button" class="btn btn-main btn-round-full mb-2" data-go="start">Non, le garder</button></div>';
+    container.appendChild(box);
+
+    var feedback = box.querySelector('[data-feedback]');
+    var dateField = box.querySelector('#move-date');
+    var timeField = box.querySelector('#move-time');
+    dateField.min = new Date().toISOString().slice(0, 10);
+
+    function show(message) {
+      feedback.textContent = message || '';
+      feedback.style.display = message ? 'block' : 'none';
+    }
+
+    async function loadTimes() {
+      var date = dateField.value;
+      if (!date) return;
+      setTimeOptions(timeField, 'Chargement des créneaux...', []);
+      try {
+        var result = await requestJson(AVAILABILITY_ENDPOINT + '?date=' + encodeURIComponent(date) + '&doctor=' + encodeURIComponent(appointment.doctor), {});
+        if (date !== dateField.value) return;
+        var free = result.slots.some(function (slot) { return slot.available; });
+        setTimeOptions(timeField, free ? 'Choisir une heure' : 'Aucun créneau libre ce jour-là', result.slots);
+        show(isDoctorOff(result.slots) ? DOCTOR_OFF_TEXT : '');
+      } catch (error) {
+        setTimeOptions(timeField, 'Créneaux indisponibles', []);
+        show(getApiErrorMessage(error));
+      }
+    }
+
+    dateField.addEventListener('change', loadTimes);
+    box.addEventListener('click', async function (event) {
+      var go = event.target.getAttribute('data-go');
+      if (go) {
+        show('');
+        box.querySelectorAll('[data-step]').forEach(function (step) {
+          step.style.display = step.getAttribute('data-step') === go ? 'block' : 'none';
+        });
+        return;
+      }
+
+      var action = event.target.getAttribute('data-send');
+      if (!action) return;
+      if (action === 'reschedule' && (!dateField.value || !timeField.value)) {
+        show('Choisissez une date et une heure.');
+        return;
+      }
+      event.target.disabled = true;
+      try {
+        await requestJson(API_ENDPOINT + '/' + encodeURIComponent(appointment.id) + '/' + action, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({ token: token, date: dateField.value, time: timeField.value })
+        });
+        await renderConfirmation();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch (error) {
+        event.target.disabled = false;
+        show(getApiErrorMessage(error));
+        if (action === 'reschedule') loadTimes();
+      }
+    });
+  }
+
   // Charge et affiche le récapitulatif dynamique sur confirmation.html.
   async function renderConfirmation() {
     var confirmationContent = document.querySelector('.confirmation-content');
@@ -785,6 +879,7 @@
         '" target="_blank" rel="noopener" class="btn btn-main-2 btn-round-full mr-2">WhatsApp la clinique</a>' +
         '<a href="appoinment.html" class="btn btn-main-2 btn-round-full">Prendre un autre rendez-vous</a>' +
         '</div>';
+      renderPatientActions(detailsContainer, appointment, requested.token);
     } catch (error) {
       if (title) {
         title.textContent = 'Serveur indisponible';
