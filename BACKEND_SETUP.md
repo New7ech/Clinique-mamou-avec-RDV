@@ -26,7 +26,7 @@ Note: le serveur utilise `node:sqlite`, disponible sur les versions recentes de 
 - `HOST`: change l'hote d'ecoute.
 - `APPOINTMENTS_DB_PATH`: chemin personnalise du fichier SQLite si vous ne voulez pas utiliser `data/appointments.db`.
 - `NOTIFICATIONS_LOG_PATH`: chemin personnalise du fichier de logs des notifications.
-- `ADMIN_PASSWORD`: mot de passe de l'espace d'administration. Valeur par defaut: `change-me` (a remplacer avant usage reel).
+- `ADMIN_PASSWORD`: mot de passe de l'espace d'administration. Sans vrai mot de passe, le serveur en genere un temporaire et l'affiche au demarrage. `change-me` et les valeurs d'exemple sont refusees.
 - `BREVO_API_KEY`: cle API Brevo. Si elle est definie, Brevo devient le canal email prioritaire.
 - `BREVO_SENDER_EMAIL`: email expediteur pour Brevo (doit etre valide dans Brevo).
 - `BREVO_SENDER_NAME`: nom expediteur pour Brevo.
@@ -114,8 +114,7 @@ Le webhook `WHATSAPP_WEBHOOK_URL` recoit un JSON de ce type:
     "dateTime": "31 decembre 2099 a 14:00",
     "status": "En attente",
     "clinicPhone": "+226 ...",
-    "appointmentLink": "",
-    "adminNote": ""
+    "appointmentLink": ""
   }
 }
 ```
@@ -142,6 +141,7 @@ Cela permet de choisir cote automatisation quel canal envoyer.
 
 ## Confidentialite
 
+- La note interne (`adminNote`) n'est jamais incluse dans les messages WhatsApp destines au patient.
 - Seuls les fichiers du site sont servis (pages `.html` a la racine, `css/`, `js/`, `images/`, `mamouimage/`, `plugins/`). La base `data/`, le code serveur, les fichiers `.md`, la configuration et `.git` ne sont jamais accessibles depuis le navigateur.
 - A la creation, chaque rendez-vous recoit un code d'acces. La page de confirmation du patient (`confirmation.html?appointment=...&token=...`) ne s'affiche qu'avec ce code.
 - `GET /api/health` ne renvoie plus aucun numero de rendez-vous.
@@ -153,7 +153,9 @@ Cela permet de choisir cote automatisation quel canal envoyer.
 - `GET /api/admin/session`
 - `POST /api/admin/login`
 - `POST /api/admin/logout`
-- `GET /api/admin/appointments`
+- `GET /api/admin/appointments` (liste filtree, plus `counts` calcule sur tous les rendez-vous)
+- `POST /api/admin/appointments` (saisie par l'accueil, statut `confirmed` par defaut)
+- `GET /api/admin/agenda?from=AAAA-MM-JJ&to=AAAA-MM-JJ` (31 jours maximum)
 - `PATCH /api/admin/appointments/:id`
 - `GET /api/appointments/:id?token=...`
 - `POST /api/appointments`

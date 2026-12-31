@@ -200,13 +200,7 @@ http://127.0.0.1:3000/admin-rendezvous.html
 
 ## 7. Definir un mot de passe admin
 
-Par defaut, le mot de passe admin est:
-
-```text
-change-me
-```
-
-Il faut le changer avant utilisation reelle.
+Si aucun mot de passe n'est defini, le serveur en genere un temporaire et l'affiche dans le terminal au demarrage. Il change a chaque redemarrage: definissez le votre.
 
 ### Dans PowerShell
 

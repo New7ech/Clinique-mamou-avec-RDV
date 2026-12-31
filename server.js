@@ -71,8 +71,15 @@ const LEGACY_APPOINTMENTS_FILE = path.join(DATA_DIR, 'appointments.json');
 const APPOINTMENTS_DB_FILE = getConfigValue('APPOINTMENTS_DB_PATH', path.join(DATA_DIR, 'appointments.db'));
 const NOTIFICATIONS_LOG = getConfigValue('NOTIFICATIONS_LOG_PATH', path.join(DATA_DIR, 'notifications.log'));
 const FORM_SUBMISSIONS_LOG = getConfigValue('FORM_SUBMISSIONS_LOG_PATH', path.join(DATA_DIR, 'form-submissions.log'));
-const ADMIN_PASSWORD = getConfigValue('ADMIN_PASSWORD', 'change-me');
-const SUPER_ADMIN_PASSWORD = getConfigValue('SUPER_ADMIN_PASSWORD', '');
+// Mots de passe d'exemple: connus de tous, donc jamais acceptes.
+const PLACEHOLDER_PASSWORDS = ['change-me', 'changez-moi-imperativement', 'super-mot-de-passe-different'];
+const isPlaceholderPassword = (value) => PLACEHOLDER_PASSWORDS.includes(value.toLowerCase());
+const CONFIGURED_ADMIN_PASSWORD = getConfigValue('ADMIN_PASSWORD');
+const CONFIGURED_SUPER_ADMIN_PASSWORD = getConfigValue('SUPER_ADMIN_PASSWORD');
+// Sans vrai mot de passe configure, on en genere un pour cette session du serveur.
+const USES_TEMPORARY_ADMIN_PASSWORD = !CONFIGURED_ADMIN_PASSWORD || isPlaceholderPassword(CONFIGURED_ADMIN_PASSWORD);
+const ADMIN_PASSWORD = USES_TEMPORARY_ADMIN_PASSWORD ? crypto.randomBytes(6).toString('hex') : CONFIGURED_ADMIN_PASSWORD;
+const SUPER_ADMIN_PASSWORD = isPlaceholderPassword(CONFIGURED_SUPER_ADMIN_PASSWORD) ? '' : CONFIGURED_SUPER_ADMIN_PASSWORD;
 const ADMIN_SESSION_COOKIE = 'clinique_mamou_admin_session';
 const ADMIN_SESSION_TTL_MS = 1000 * 60 * 60 * 8;
 const ADMIN_SESSIONS = new Map();
@@ -95,6 +102,8 @@ let APPOINTMENTS_DB_STATEMENTS = null;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX = 60;
 const RATE_LIMIT_LOGIN_MAX = 5;
+// L'accueil navigue dans l'agenda et enregistre beaucoup: limite plus large une fois connecte.
+const RATE_LIMIT_ADMIN_MAX = 300;
 const _rateLimits = new Map();
 // Ne faire confiance a X-Forwarded-For que derriere un proxy connu (nginx, etc.).
 const TRUST_PROXY = ['1', 'true', 'yes', 'on'].includes(getConfigValue('TRUST_PROXY').toLowerCase());
@@ -634,6 +643,13 @@ function isSlotWithinOpeningHours(config, dateValue, timeValue) {
   return start >= range.open && start + SLOT_DURATION_MINUTES <= range.close;
 }
 
+// Numero au format international sans "+". Un numero local a 8 chiffres recoit
+// l'indicatif du Burkina Faso (226).
+function toInternationalPhoneDigits(value) {
+  const digits = sanitize(value).replace(/[^\d]/g, '').replace(/^00/, '');
+  return digits.length === 8 ? `226${digits}` : digits;
+}
+
 function countPhoneDigits(value) {
   return sanitize(value).replace(/[^\d]/g, '').length;
 }
@@ -677,7 +693,7 @@ function isValidEmail(value) {
 }
 
 // Validation metier minimale avant creation d'un rendez-vous.
-function validateAppointmentPayload(payload) {
+function validateAppointmentPayload(payload, { allowStartedToday = false } = {}) {
   const errors = [];
   const service = payload.service.toLowerCase();
   const doctor = payload.doctor.toLowerCase();
@@ -712,7 +728,8 @@ function validateAppointmentPayload(payload) {
     errors.push('L adresse email du patient est invalide.');
   }
 
-  if (!errors.length && isPastSlot(payload.date, payload.time)) {
+  const startedToday = allowStartedToday && payload.date === getClinicToday();
+  if (!errors.length && !startedToday && isPastSlot(payload.date, payload.time)) {
     errors.push('Le creneau choisi est deja passe.');
   }
 
@@ -998,12 +1015,12 @@ function isDuplicateSlot(appointments, nextAppointment, ignoredId = '') {
 
 // Evite qu'un meme patient envoie deux fois la meme demande (double clic, retour arriere...).
 function isSamePatientDuplicate(appointments, nextAppointment) {
-  const phone = sanitize(nextAppointment.patientPhone).replace(/[^\d]/g, '');
+  const phone = toInternationalPhoneDigits(nextAppointment.patientPhone);
   return appointments.some((appointment) =>
     appointment.status !== 'cancelled' &&
     appointment.date === nextAppointment.date &&
     appointment.time === nextAppointment.time &&
-    sanitize(appointment.patientPhone).replace(/[^\d]/g, '') === phone
+    toInternationalPhoneDigits(appointment.patientPhone) === phone
   );
 }
 
@@ -1317,6 +1334,7 @@ function buildEmailNotificationPayload(eventName, appointment) {
 }
 
 // Construit le message WhatsApp destine au patient.
+// La note interne (adminNote) ne doit jamais y figurer.
 function buildWhatsAppNotificationPayload(eventName, appointment) {
   const headline =
     eventName === 'appointment.created'
@@ -1336,10 +1354,6 @@ function buildWhatsAppNotificationPayload(eventName, appointment) {
     `Statut: ${statusLabel}`
   ];
 
-  if (appointment.adminNote) {
-    lines.push(`Note: ${appointment.adminNote}`);
-  }
-
   if (appointmentLink) {
     lines.push(`Suivi: ${appointmentLink}`);
   }
@@ -1350,7 +1364,7 @@ function buildWhatsAppNotificationPayload(eventName, appointment) {
     channel: 'whatsapp',
     event: eventName,
     from: CLINIC_WHATSAPP_NUMBER,
-    to: appointment.patientPhone,
+    to: `+${toInternationalPhoneDigits(appointment.patientPhone)}`,
     templateName: eventName === 'appointment.created' ? 'appointment_created_fr' : 'appointment_updated_fr',
     templateLanguage: 'fr',
     message: lines.join('\n'),
@@ -1363,8 +1377,7 @@ function buildWhatsAppNotificationPayload(eventName, appointment) {
       dateTime: formatAppointmentDateTime(appointment.date, appointment.time),
       status: statusLabel,
       clinicPhone: CLINIC_PHONE,
-      appointmentLink,
-      adminNote: appointment.adminNote || ''
+      appointmentLink
     }
   };
 }
@@ -1713,20 +1726,21 @@ function getAppointmentById(appointments, appointmentId) {
   return appointments.find((appointment) => appointment.id === appointmentId) || null;
 }
 
-function createAppointmentRecord(payload) {
+function createAppointmentRecord(payload, { status = 'pending', adminNote = '' } = {}) {
   return {
     ...payload,
     id: generateAppointmentId(),
-    status: 'pending',
+    status,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
-    adminNote: '',
+    adminNote,
     accessToken: crypto.randomBytes(18).toString('base64url')
   };
 }
 
-// Creation publique d'un rendez-vous depuis le site.
-async function handleCreateAppointment(request, response) {
+// Creation d'un rendez-vous: depuis le site (public) ou par l'accueil (fromReception,
+// reserve aux administrateurs connectes). Les memes regles de creneau s'appliquent.
+async function handleCreateAppointment(request, response, { fromReception = false } = {}) {
   let body;
 
   try {
@@ -1737,7 +1751,21 @@ async function handleCreateAppointment(request, response) {
   }
 
   const payload = normalizeAppointmentPayload(body);
-  let errors = validateAppointmentPayload(payload);
+  let status = 'pending';
+  let adminNote = '';
+
+  if (fromReception) {
+    payload.source = 'accueil';
+    status = sanitize(body.status) || 'confirmed';
+    adminNote = sanitize(body.adminNote);
+
+    if (!['pending', 'confirmed'].includes(status)) {
+      sendJson(response, 422, { error: 'Statut invalide.' });
+      return;
+    }
+  }
+
+  let errors = validateAppointmentPayload(payload, { allowStartedToday: fromReception });
 
   if (!errors.length) {
     errors = validateBookingRules(payload, getClinicConfig());
@@ -1752,7 +1780,9 @@ async function handleCreateAppointment(request, response) {
 
   if (isSamePatientDuplicate(appointments, payload)) {
     sendJson(response, 409, {
-      error: 'Vous avez deja une demande de rendez-vous a ce creneau. Inutile de la renvoyer.'
+      error: fromReception
+        ? 'Ce patient a deja un rendez-vous a ce creneau.'
+        : 'Vous avez deja une demande de rendez-vous a ce creneau. Inutile de la renvoyer.'
     });
     return;
   }
@@ -1764,7 +1794,7 @@ async function handleCreateAppointment(request, response) {
     return;
   }
 
-  const appointment = createAppointmentRecord(payload);
+  const appointment = createAppointmentRecord(payload, { status, adminNote });
   appointments.push(appointment);
   writeAppointments(sortAppointments(appointments));
 
@@ -1831,17 +1861,27 @@ async function handleUpdateAppointment(request, response, appointmentId) {
     return;
   }
 
+  const configuredDoctors = (getClinicConfig().doctors || []).map(sanitize);
+  if (
+    nextAppointment.doctor !== currentAppointment.doctor &&
+    (!nextAppointment.doctor || (configuredDoctors.length && !configuredDoctors.includes(nextAppointment.doctor)))
+  ) {
+    sendJson(response, 422, { error: 'Ce medecin n est pas dans la liste de la clinique.' });
+    return;
+  }
+
   // Un rendez-vous passe doit pouvoir etre marque "termine" ou annote.
   // On ne controle le creneau que s'il change (ou si le dossier est rouvert).
-  const slotChanged =
+  const timeChanged =
     nextAppointment.date !== currentAppointment.date ||
     nextAppointment.time !== currentAppointment.time ||
-    nextAppointment.doctor !== currentAppointment.doctor ||
     (['cancelled', 'completed'].includes(currentAppointment.status) &&
       ['pending', 'confirmed'].includes(nextAppointment.status));
+  // Attribuer un medecin a un rendez-vous deja commence reste possible.
+  const slotChanged = timeChanged || nextAppointment.doctor !== currentAppointment.doctor;
   const isActive = ['pending', 'confirmed'].includes(nextAppointment.status);
 
-  if (isActive && slotChanged && isPastSlot(nextAppointment.date, nextAppointment.time)) {
+  if (isActive && timeChanged && isPastSlot(nextAppointment.date, nextAppointment.time)) {
     sendJson(response, 422, { error: 'Le creneau choisi est deja passe.' });
     return;
   }
@@ -1912,6 +1952,17 @@ function filterAppointments(appointments, searchParams) {
 
     return true;
   });
+}
+
+// Compteurs calcules sur tous les rendez-vous, quels que soient les filtres affiches.
+function countAppointmentsByStatus(appointments) {
+  const counts = { total: appointments.length, pending: 0, confirmed: 0, completed: 0, cancelled: 0 };
+  for (const appointment of appointments) {
+    if (counts[appointment.status] !== undefined && appointment.status !== 'total') {
+      counts[appointment.status] += 1;
+    }
+  }
+  return counts;
 }
 
 // Routeur API principal. Toute nouvelle fonctionnalite serveur
@@ -2028,12 +2079,46 @@ async function handleApi(request, response, requestUrl) {
       return true;
     }
 
-    const filtered = sortAppointments(filterAppointments(readAppointments(), requestUrl.searchParams));
+    const all = readAppointments();
+    const filtered = sortAppointments(filterAppointments(all, requestUrl.searchParams));
     const page = Math.max(1, Number(requestUrl.searchParams.get('page') || 1));
     const limit = Math.min(100, Math.max(1, Number(requestUrl.searchParams.get('limit') || 50)));
     const total = filtered.length;
     const appointments = filtered.slice((page - 1) * limit, page * limit);
-    sendJson(response, 200, { appointments, total, page, limit, pages: Math.ceil(total / limit) });
+    sendJson(response, 200, {
+      appointments,
+      total,
+      page,
+      limit,
+      pages: Math.ceil(total / limit),
+      counts: countAppointmentsByStatus(all),
+      doctors: Array.from(new Set(all.map((appointment) => appointment.doctor).filter(Boolean))).sort()
+    });
+    return true;
+  }
+
+  // Rendez-vous saisi par l'accueil (patient au telephone ou sur place).
+  if (request.method === 'POST' && pathname === '/api/admin/appointments') {
+    if (!requireAdminAuth(request, response)) return true;
+    await handleCreateAppointment(request, response, { fromReception: true });
+    return true;
+  }
+
+  // Agenda: tous les rendez-vous d'une periode courte, sans pagination.
+  if (request.method === 'GET' && pathname === '/api/admin/agenda') {
+    if (!requireAdminAuth(request, response)) return true;
+    const from = sanitize(requestUrl.searchParams.get('from'));
+    const to = sanitize(requestUrl.searchParams.get('to')) || from;
+
+    if (!isValidDateString(from) || !isValidDateString(to) || to < from || to > addDaysToDateString(from, 31)) {
+      sendJson(response, 422, { error: 'Periode invalide (31 jours maximum).' });
+      return true;
+    }
+
+    const appointments = sortAppointments(
+      readAppointments().filter((appointment) => appointment.date >= from && appointment.date <= to)
+    );
+    sendJson(response, 200, { from, to, today: getClinicToday(), appointments });
     return true;
   }
 
@@ -2302,13 +2387,22 @@ function serveStaticFile(requestUrl, response) {
 
 function createAppServer() {
   return http.createServer(async (request, response) => {
-    const requestUrl = new URL(request.url, `http://${request.headers.host || `${HOST}:${PORT}`}`);
+    let requestUrl;
+
+    // Une adresse mal formee ne doit jamais arreter le serveur.
+    try {
+      requestUrl = new URL(request.url, `http://${request.headers.host || `${HOST}:${PORT}`}`);
+    } catch (error) {
+      sendJson(response, 400, { error: 'Adresse invalide.' });
+      return;
+    }
 
     try {
       if (requestUrl.pathname.startsWith('/api/')) {
         const isLogin = requestUrl.pathname === '/api/admin/login' && request.method === 'POST';
-        const max = isLogin ? RATE_LIMIT_LOGIN_MAX : RATE_LIMIT_MAX;
-        if (isRateLimited(request, max, isLogin ? 'login' : 'api')) {
+        const isAdminCall = !isLogin && requestUrl.pathname.startsWith('/api/admin/') && hasValidAdminSession(request);
+        const max = isLogin ? RATE_LIMIT_LOGIN_MAX : isAdminCall ? RATE_LIMIT_ADMIN_MAX : RATE_LIMIT_MAX;
+        if (isRateLimited(request, max, isLogin ? 'login' : isAdminCall ? 'admin' : 'api')) {
           sendJson(response, 429, { error: 'Trop de requêtes. Veuillez patienter une minute.' });
           return;
         }
@@ -2347,6 +2441,11 @@ function startServer(host = HOST, port = PORT) {
   server.listen(port, host, () => {
     ensureDataStore();
     console.log(`Clinique Mamou server running at http://${host}:${port}`);
+    if (USES_TEMPORARY_ADMIN_PASSWORD) {
+      console.log('');
+      console.log('ATTENTION: aucun vrai mot de passe admin n est defini (variable ADMIN_PASSWORD).');
+      console.log(`Mot de passe admin temporaire, valable jusqu a l arret du serveur: ${ADMIN_PASSWORD}`);
+    }
   });
 
   return server;

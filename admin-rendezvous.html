@@ -32,6 +32,46 @@
     .log-ok  { color: #28a745; }
     .log-err { color: #dc3545; }
     .pagination-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    /* La fiche doit passer au-dessus de l'en-tête du site. */
+    .modal-backdrop { z-index: 10040; }
+    .modal { z-index: 10050; }
+    @media (max-width: 575px) {
+      .header-top-bar .align-items-center { flex-wrap: wrap; gap: 8px; }
+      .header-top-bar .d-flex > img + div { flex: 1; min-width: 0; }
+      .agenda-toolbar select.form-control, .agenda-toolbar input.form-control { width: 100%; }
+    }
+    .header-top-bar .admin-title { color: #fff !important; }
+    .header-top-bar .admin-subtitle { color: #d5def0; font-size: .95rem; }
+    /* Agenda */
+    .agenda-toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+    .agenda-toolbar > div { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .agenda-toolbar .form-control { width: auto; max-width: 100%; height: 40px; }
+    .agenda-btn { border: 1px solid #c9d2e3; background: #fff; color: #223a66; border-radius: 8px; min-height: 40px; padding: 0 14px; font-weight: 600; cursor: pointer; }
+    .agenda-btn:hover { background: #eef2f9; }
+    .agenda-btn[aria-pressed="true"], .agenda-btn.primary { background: #223a66; border-color: #223a66; color: #fff; }
+    .agenda-btn:focus-visible, .agenda-event:focus-visible, .agenda-free:focus-visible { outline: 3px solid #f6a609; outline-offset: 1px; }
+    .agenda-title { font-size: 1.2rem; font-weight: 700; color: #223a66; margin: 0 0 12px; }
+    .agenda-title::first-letter { text-transform: uppercase; }
+    .agenda-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: .88rem; color: #495057; margin-top: 12px; }
+    .agenda-legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+    .agenda-scroll { position: relative; overflow: auto; max-height: 72vh; border: 1px solid #dfe5ef; border-radius: 10px; }
+    .agenda-grid { border-collapse: separate; border-spacing: 0; width: 100%; table-layout: fixed; }
+    .agenda-grid th, .agenda-grid td { border-right: 1px solid #e6eaf2; border-bottom: 1px solid #e6eaf2; padding: 3px; vertical-align: top; }
+    .agenda-grid thead th { position: sticky; top: 0; z-index: 2; background: #f3f6fb; color: #223a66; font-size: .9rem; padding: 10px 8px; text-align: center; }
+    .agenda-grid thead th.is-today { background: #223a66; color: #fff; }
+    .agenda-grid .agenda-time { position: sticky; left: 0; z-index: 1; width: 64px; background: #f3f6fb; color: #495057; font-size: .85rem; font-weight: 600; text-align: center; padding-top: 9px; }
+    .agenda-grid thead .agenda-time { z-index: 3; }
+    .agenda-grid td.is-closed { background: repeating-linear-gradient(45deg, #f4f5f7, #f4f5f7 6px, #eceef2 6px, #eceef2 12px); }
+    .agenda-grid tr.is-now .agenda-time { background: #f6a609; color: #1d2b45; }
+    .agenda-free { display: block; width: 100%; min-height: 32px; border: 0; border-radius: 6px; background: transparent; color: #8a97ad; font-size: .8rem; cursor: pointer; }
+    .agenda-free:hover, .agenda-free:focus { background: #e8f0fe; color: #223a66; }
+    .agenda-event { display: block; width: 100%; text-align: left; border: 0; border-left: 4px solid; border-radius: 6px; padding: 5px 7px; margin-bottom: 3px; font-size: .84rem; line-height: 1.3; color: #1d2b45; cursor: pointer; overflow-wrap: anywhere; }
+    .agenda-event strong { display: block; }
+    .agenda-event:hover { filter: brightness(.96); }
+    .ev-pending   { background: #fff3d6; border-color: #f6a609; }
+    .ev-confirmed { background: #dcf3e2; border-color: #28a745; }
+    .ev-completed { background: #e9ecef; border-color: #6c757d; }
+    .ev-cancelled { background: #fbe3e5; border-color: #dc3545; text-decoration: line-through; }
     #admin-tabs { border-bottom: 2px solid #dee2e6; }
   </style>
 </head>
@@ -43,8 +83,8 @@
         <div class="d-flex align-items-center mb-3 mb-lg-0">
           <img src="images/logo.png" alt="Clinique Mamou" class="img-fluid mr-3" style="max-height:52px;">
           <div>
-            <h1 class="h4 mb-1">Administration — Clinique Médicale Mamou</h1>
-            <p class="mb-0 admin-muted">Espace interne pour gérer rendez-vous, paramètres et maintenance.</p>
+            <h1 class="h4 mb-1 admin-title">Administration — {{CLINIC_NAME}}</h1>
+            <p class="mb-0 admin-subtitle">Espace interne pour gérer rendez-vous, paramètres et maintenance.</p>
           </div>
         </div>
         <div class="d-flex align-items-center">
@@ -94,6 +134,11 @@
           <li class="nav-item">
             <a class="nav-link active" id="tab-rdv-link" data-toggle="tab" href="#tab-rdv" role="tab">
               <i class="icofont-calendar mr-1"></i> Rendez-vous
+            </a>
+          </li>
+          <li class="nav-item">
+            <a class="nav-link" id="tab-agenda-link" data-toggle="tab" href="#tab-agenda" role="tab">
+              <i class="icofont-ui-calendar mr-1"></i> Agenda
             </a>
           </li>
           <li class="nav-item" id="tab-settings-li">
@@ -180,7 +225,10 @@
                   <h3 class="mb-1">Liste des rendez-vous</h3>
                   <p class="mb-0 admin-muted">Mettez à jour le statut, contactez le patient, supprimez les dossiers clos.</p>
                 </div>
-                <span class="badge badge-light px-3 py-2" id="appointments-count">0 rendez-vous</span>
+                <div class="d-flex align-items-center flex-wrap">
+                  <span class="badge badge-light px-3 py-2 mr-3" id="appointments-count">0 rendez-vous</span>
+                  <button class="agenda-btn primary" type="button" data-new-appointment>+ Nouveau rendez-vous</button>
+                </div>
               </div>
 
               <div class="table-responsive">
@@ -219,6 +267,36 @@
               </div>
             </div>
           </div><!-- /tab-rdv -->
+
+          <!-- ══════════ ONGLET AGENDA ══════════ -->
+          <div class="tab-pane fade" id="tab-agenda" role="tabpanel">
+            <div class="admin-card">
+              <div class="agenda-toolbar">
+                <div>
+                  <button id="agenda-prev" class="agenda-btn" type="button" aria-label="Période précédente">‹</button>
+                  <button id="agenda-today" class="agenda-btn" type="button">Aujourd'hui</button>
+                  <button id="agenda-next" class="agenda-btn" type="button" aria-label="Période suivante">›</button>
+                  <input id="agenda-date" type="date" class="form-control" aria-label="Aller à une date">
+                </div>
+                <div>
+                  <button class="agenda-btn" type="button" data-agenda-view="day" aria-pressed="true">Jour</button>
+                  <button class="agenda-btn" type="button" data-agenda-view="week" aria-pressed="false">Semaine</button>
+                  <select id="agenda-doctor" class="form-control" aria-label="Médecin affiché"></select>
+                  <button class="agenda-btn primary" type="button" data-new-appointment>+ Nouveau rendez-vous</button>
+                </div>
+              </div>
+              <h3 id="agenda-title" class="agenda-title" aria-live="polite"></h3>
+              <div id="agenda-feedback" class="alert alert-danger" style="display:none;" role="alert"></div>
+              <div id="agenda-scroll" class="agenda-scroll"></div>
+              <div class="agenda-legend">
+                <span><i style="background:#f6a609"></i>En attente</span>
+                <span><i style="background:#28a745"></i>Confirmé</span>
+                <span><i style="background:#6c757d"></i>Terminé</span>
+                <span><i style="background:#dc3545"></i>Annulé</span>
+                <label class="mb-0"><input id="agenda-show-cancelled" type="checkbox"> Afficher les annulés</label>
+              </div>
+            </div>
+          </div><!-- /tab-agenda -->
 
           <!-- ══════════ ONGLET PARAMÈTRES ══════════ -->
           <div class="tab-pane fade" id="tab-settings" role="tabpanel">
@@ -389,8 +467,47 @@
     </div>
   </main>
 
+  <!-- Fiche d'un rendez-vous: création par l'accueil ou modification depuis l'agenda -->
+  <div class="modal fade" id="appointment-modal" tabindex="-1" role="dialog" aria-labelledby="appointment-modal-title" aria-hidden="true">
+    <div class="modal-dialog modal-lg" role="document">
+      <form class="modal-content" id="appointment-modal-form" novalidate>
+        <div class="modal-header">
+          <h4 class="modal-title" id="appointment-modal-title"></h4>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Fermer"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div id="appointment-modal-feedback" class="alert" style="display:none;" role="alert"></div>
+          <div id="modal-patient-summary" class="mb-3"></div>
+          <div class="row">
+            <div class="col-md-6 form-group" data-create-only><label for="modal-name">Nom complet du patient</label><input id="modal-name" class="form-control" maxlength="120" autocomplete="off"></div>
+            <div class="col-md-6 form-group" data-create-only><label for="modal-phone">Téléphone</label><input id="modal-phone" type="tel" class="form-control" placeholder="70 00 00 00" autocomplete="off"></div>
+            <div class="col-md-6 form-group" data-create-only><label for="modal-service">Service</label><select id="modal-service" class="form-control"></select></div>
+            <div class="col-md-6 form-group"><label for="modal-doctor">Médecin</label><select id="modal-doctor" class="form-control"></select></div>
+            <div class="col-md-6 form-group"><label for="modal-date">Date</label><input id="modal-date" type="date" class="form-control"></div>
+            <div class="col-md-6 form-group"><label for="modal-time">Heure</label><select id="modal-time" class="form-control"></select></div>
+            <div class="col-md-6 form-group"><label for="modal-status">Statut</label><select id="modal-status" class="form-control"></select></div>
+            <div class="col-md-12 form-group mb-0"><label for="modal-note">Note interne (jamais envoyée au patient)</label><textarea id="modal-note" class="form-control" rows="2" style="min-height:70px;"></textarea></div>
+          </div>
+          <div id="modal-contact" class="border-top mt-3 pt-3" style="display:none;">
+            <label for="modal-wa-kind">Message WhatsApp au patient</label>
+            <div class="d-flex flex-wrap" style="gap:8px;">
+              <select id="modal-wa-kind" class="form-control" style="width:auto;"></select>
+              <a id="modal-wa-link" class="agenda-btn d-inline-flex align-items-center" target="_blank" rel="noopener">Ouvrir WhatsApp</a>
+              <a id="modal-tel-link" class="agenda-btn d-inline-flex align-items-center">Appeler</a>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="agenda-btn" data-dismiss="modal">Fermer</button>
+          <button type="submit" class="agenda-btn primary" id="modal-submit">Enregistrer</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script src="plugins/jquery/jquery.js"></script>
   <script src="plugins/bootstrap/bootstrap.min.js"></script>
   <script src="js/admin-rendezvous.js"></script>
+  <script src="js/admin-agenda.js"></script>
 </body>
 </html>

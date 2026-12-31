@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import net from 'node:net';
+import { spawn } from 'node:child_process';
 import { after, before, test } from 'node:test';
 
 const rootDir = process.cwd();
@@ -148,7 +149,7 @@ before(async () => {
 
   process.env.PORT = String(port);
   process.env.HOST = '127.0.0.1';
-  process.env.ADMIN_PASSWORD = 'change-me';
+  process.env.ADMIN_PASSWORD = 'mot-de-passe-de-test';
   process.env.APPOINTMENTS_DB_PATH = appointmentsDbPath;
   process.env.NOTIFICATIONS_LOG_PATH = notificationsLogPath;
   process.env.FORM_SUBMISSIONS_LOG_PATH = formSubmissionsLogPath;
@@ -269,7 +270,7 @@ test('les parcours rendez-vous et admin fonctionnent bout en bout', async () => 
       'Content-Type': 'application/json; charset=utf-8'
     },
     body: JSON.stringify({
-      password: 'change-me'
+      password: 'mot-de-passe-de-test'
     })
   });
 
@@ -551,7 +552,7 @@ test('un patient sans medecin precis ne bloque pas le creneau et ne peut pas dou
 });
 
 test('un rendez-vous passe peut etre marque termine', async () => {
-  const login = await jsonPost('/api/admin/login', { password: 'change-me' });
+  const login = await jsonPost('/api/admin/login', { password: 'mot-de-passe-de-test' });
   assert.equal(login.response.status, 200);
   const cookie = getCookie(login.response);
 
@@ -580,4 +581,92 @@ test('un rendez-vous passe peut etre marque termine', async () => {
     body: JSON.stringify({ status: 'confirmed', date: futureDate(-2), time: '16:00' })
   });
   assert.equal(moveToPast.response.status, 422, 'on ne deplace pas un rendez-vous actif dans le passe');
+});
+
+async function loginAsAdmin() {
+  const login = await jsonPost('/api/admin/login', { password: 'mot-de-passe-de-test' });
+  assert.equal(login.response.status, 200);
+  return { Cookie: getCookie(login.response), 'Content-Type': 'application/json; charset=utf-8' };
+}
+
+test('une adresse mal formee ne coupe pas le serveur', async () => {
+  const reply = await new Promise((resolve, reject) => {
+    const socket = net.connect(Number(new URL(baseUrl).port), '127.0.0.1', () => {
+      socket.write('GET // HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+    });
+    let data = '';
+    socket.on('data', (chunk) => { data += chunk; });
+    socket.on('end', () => resolve(data));
+    socket.on('error', reject);
+  });
+  assert.match(reply, /^HTTP\/1\.1 400/);
+  assert.equal((await request('/api/health')).response.status, 200);
+});
+
+test('l accueil saisit un rendez-vous, l attribue et le retrouve dans l agenda', async () => {
+  const date = futureDate(20, 2);
+  const body = appointmentBody({ doctor: DOCTOR_ANY, date, time: '09:30', patientPhone: '70 77 77 77', adminNote: 'NOTE-SECRETE' });
+
+  const anonymous = await jsonPost('/api/admin/appointments', body);
+  assert.equal(anonymous.response.status, 401);
+  assert.equal((await request(`/api/admin/agenda?from=${date}`)).response.status, 401);
+
+  const headers = await loginAsAdmin();
+  const created = await jsonPost('/api/admin/appointments', body, headers);
+  assert.equal(created.response.status, 201);
+  assert.equal(created.payload.appointment.status, 'confirmed');
+  const id = created.payload.appointment.id;
+
+  const sameWithPrefix = await jsonPost('/api/appointments', appointmentBody({ date, time: '09:30', patientPhone: '+226 70 77 77 77' }));
+  assert.equal(sameWithPrefix.response.status, 409, 'meme numero avec ou sans 226');
+
+  const patch = (payload) => request(`/api/admin/appointments/${id}`, { method: 'PATCH', headers, body: JSON.stringify(payload) });
+  assert.equal((await patch({ doctor: 'Dr Inconnu' })).response.status, 422);
+
+  await jsonPost('/api/appointments', appointmentBody({ doctor: DOCTOR_A, date, time: '09:30', patientPhone: '70888888' }));
+  assert.equal((await patch({ doctor: DOCTOR_A })).response.status, 409, 'medecin deja pris');
+  const assigned = await patch({ doctor: DOCTOR_B });
+  assert.equal(assigned.response.status, 200);
+  assert.equal(assigned.payload.appointment.doctor, DOCTOR_B);
+
+  const agenda = await request(`/api/admin/agenda?from=${date}&to=${date}`, { headers });
+  assert.equal(agenda.payload.appointments.length, 2);
+  assert.equal((await request('/api/admin/agenda?from=2026-01-01&to=2026-12-31', { headers })).response.status, 422);
+
+  const whatsapp = readJsonLines(notificationsLogPath).filter((entry) => entry.channel === 'whatsapp' && entry.appointmentId === id);
+  assert.ok(whatsapp.length >= 2);
+  assert.doesNotMatch(JSON.stringify(whatsapp), /NOTE-SECRETE/);
+  assert.equal(whatsapp[0].to, '+22670777777');
+});
+
+test('les compteurs ne dependent pas du filtre', async () => {
+  const headers = await loginAsAdmin();
+  const all = await request('/api/admin/appointments', { headers });
+  const filtered = await request('/api/admin/appointments?status=cancelled', { headers });
+  assert.equal(filtered.payload.total, 0);
+  assert.deepEqual(filtered.payload.counts, all.payload.counts);
+  assert.equal(all.payload.counts.total, all.payload.total);
+});
+
+test('le mot de passe d exemple est refuse et remplace par un mot de passe temporaire', async () => {
+  const port = await getFreePort();
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: rootDir,
+    env: { ...process.env, PORT: String(port), ADMIN_PASSWORD: 'change-me', APPOINTMENTS_DB_PATH: path.join(tempDir, 'mdp.db') }
+  });
+  try {
+    const output = await new Promise((resolve, reject) => {
+      let text = '';
+      child.stdout.on('data', (chunk) => { text += chunk; if (/temporaire.*: \w+/.test(text)) resolve(text); });
+      child.on('exit', () => reject(new Error('serveur arrete')));
+    });
+    const temporary = /temporaire.*: (\w+)/.exec(output)[1];
+    const login = (password) => fetch(`http://127.0.0.1:${port}/api/admin/login`, { method: 'POST', body: JSON.stringify({ password }) });
+    assert.equal((await login('change-me')).status, 401);
+    assert.equal((await login(temporary)).status, 200);
+  } finally {
+    const closed = new Promise((resolve) => child.once('close', resolve));
+    child.kill();
+    await closed;
+  }
 });

@@ -1,3 +1,4 @@
+# 'change-me' est refuse par le serveur: mettez votre propre mot de passe.
 $env:ADMIN_PASSWORD = 'change-me'
 
 $env:BREVO_API_KEY='votre-cle-api-brevo'

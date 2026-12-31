@@ -19,7 +19,11 @@
     filters: { status: 'all', doctor: '', date: '' },
     authenticated: false,
     role: null,
-    clinicConfig: null
+    clinicConfig: null,
+    publicConfig: null,
+    counts: null,
+    doctors: [],
+    moved: {}
   };
 
   function byId(id) { return document.getElementById(id); }
@@ -32,23 +36,82 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
-  function normalizePhoneDigits(value) { return sanitize(value).replace(/[^\d]/g, ''); }
+  // Numéro au format international: un numéro local à 8 chiffres reçoit l'indicatif 226.
+  function toInternationalPhoneDigits(value) {
+    var digits = sanitize(value).replace(/[^\d]/g, '').replace(/^00/, '');
+    return digits.length === 8 ? '226' + digits : digits;
+  }
 
-  function buildPatientWhatsAppMessage(appointment) {
-    var lines = [
-      'Bonjour ' + (sanitize(appointment.patientName) || ''),
-      'La clinique souhaite vous joindre au sujet de votre rendez-vous.'
-    ];
-    if (appointment.id) lines.push('Numéro: ' + appointment.id);
-    if (appointment.date || appointment.time) lines.push('Créneau: ' + formatDateTime(appointment.date, appointment.time));
-    lines.push('Merci de nous recontacter dès que possible.');
+  var WHATSAPP_KINDS = {
+    contact: 'Demander de rappeler',
+    confirmed: 'Confirmer',
+    moved: 'Prévenir du déplacement',
+    cancelled: 'Prévenir de l\'annulation',
+    reminder: 'Rappeler le rendez-vous'
+  };
+
+  // Message proposé d'office selon la situation du rendez-vous.
+  function defaultWhatsAppKind(appointment) {
+    if (appointment.status === 'cancelled') return 'cancelled';
+    if (appointment.status !== 'confirmed') return 'contact';
+    return state.moved[appointment.id] ? 'moved' : 'confirmed';
+  }
+
+  function clinicValue(key, fallback) {
+    var clinic = (state.publicConfig && state.publicConfig.clinic) || {};
+    return sanitize(clinic[key]) || fallback;
+  }
+
+  // La note interne n'est jamais reprise dans ces messages.
+  function buildPatientWhatsAppMessage(appointment, kind) {
+    var clinic = clinicValue('name', 'la clinique');
+    var phone = clinicValue('phone', '');
+    var slot = formatPlainDateTime(appointment.date, appointment.time);
+    var intro = {
+      contact: clinic + ' souhaite vous joindre au sujet de votre demande de rendez-vous. Merci de nous rappeler dès que possible.',
+      confirmed: 'Votre rendez-vous à ' + clinic + ' est confirmé.',
+      moved: 'Votre rendez-vous à ' + clinic + ' a été déplacé. Voici le nouveau créneau.',
+      cancelled: 'Votre rendez-vous à ' + clinic + ' est annulé. Contactez-nous pour choisir une autre date.',
+      reminder: 'Nous vous rappelons votre rendez-vous à ' + clinic + '.'
+    }[kind];
+    var lines = ['Bonjour ' + sanitize(appointment.patientName) + ',', intro, ''];
+    lines.push((kind === 'cancelled' ? 'Créneau annulé : ' : 'Date : ') + slot);
+    if (!isUnassignedDoctor(appointment.doctor)) lines.push('Médecin : ' + appointment.doctor.replace(/\s*\([^)]*\)\s*$/, ''));
+    lines.push('Service : ' + sanitize(appointment.service));
+    if (kind !== 'cancelled' && kind !== 'contact' && clinicValue('address', '')) lines.push('Adresse : ' + clinicValue('address', ''));
+    lines.push('Numéro : ' + sanitize(appointment.id));
+    if (kind === 'confirmed' || kind === 'moved' || kind === 'reminder') {
+      lines.push('', 'En cas d\'empêchement, merci de nous prévenir' + (phone ? ' au ' + phone : '') + '.');
+    } else if (phone) {
+      lines.push('', 'Téléphone : ' + phone);
+    }
     return lines.join('\n');
   }
 
-  function buildPatientWhatsAppLink(appointment) {
-    var digits = normalizePhoneDigits(appointment && appointment.patientPhone);
+  function buildPatientWhatsAppLink(appointment, kind) {
+    var digits = toInternationalPhoneDigits(appointment && appointment.patientPhone);
     if (!digits) return '';
-    return 'https://wa.me/' + digits + '?text=' + encodeURIComponent(buildPatientWhatsAppMessage(appointment));
+    return 'https://wa.me/' + digits + '?text=' + encodeURIComponent(buildPatientWhatsAppMessage(appointment, kind || defaultWhatsAppKind(appointment)));
+  }
+
+  function whatsAppKindOptions(appointment) {
+    var selected = defaultWhatsAppKind(appointment);
+    return Object.keys(WHATSAPP_KINDS).map(function (kind) {
+      return '<option value="' + kind + '"' + (kind === selected ? ' selected' : '') + '>' + escapeHtml(WHATSAPP_KINDS[kind]) + '</option>';
+    }).join('');
+  }
+
+  function isUnassignedDoctor(doctor) {
+    return !sanitize(doctor) || /^autre|non sp[ée]cifi[ée]/i.test(sanitize(doctor));
+  }
+
+  // Médecins de la configuration, plus celui du dossier s'il a quitté la liste.
+  function doctorOptions(current) {
+    var doctors = ((state.publicConfig && state.publicConfig.doctors) || []).slice();
+    if (current && doctors.indexOf(current) === -1) doctors.unshift(current);
+    return doctors.map(function (d) {
+      return '<option value="' + escapeHtml(d) + '"' + (d === current ? ' selected' : '') + '>' + escapeHtml(d) + '</option>';
+    }).join('');
   }
 
   function buildPatientMailLink(appointment) {
@@ -192,6 +255,14 @@
       ' à ' + escapeHtml(timeValue || '');
   }
 
+  // Même format, en texte brut et avec le jour, pour les messages envoyés au patient.
+  function formatPlainDateTime(dateValue, timeValue) {
+    var date = new Date(dateValue + 'T00:00:00Z');
+    if (Number.isNaN(date.getTime())) return sanitize(dateValue + ' ' + (timeValue || ''));
+    return date.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }) +
+      ' à ' + sanitize(timeValue);
+  }
+
   // ── API ──────────────────────────────────────────────────────────────────────
 
   async function requestJson(url, options) {
@@ -221,18 +292,12 @@
 
   // ── Appointments tab ─────────────────────────────────────────────────────────
 
+  // Compteurs de toute la clinique: ils ne dépendent ni des filtres ni de la page.
   function updateStats() {
-    var counts = { total: state.total, pending: 0, confirmed: 0, completed: 0, cancelled: 0 };
-    for (var i = 0; i < state.appointments.length; i++) {
-      var a = state.appointments[i];
-      if (counts[a.status] !== undefined) counts[a.status]++;
-    }
-    // For the visible page stats — counters reflect page, total from server
-    byId('stat-total').textContent = String(state.total);
-    byId('stat-pending').textContent = String(counts.pending);
-    byId('stat-confirmed').textContent = String(counts.confirmed);
-    byId('stat-completed').textContent = String(counts.completed);
-    byId('stat-cancelled').textContent = String(counts.cancelled);
+    var counts = state.counts || {};
+    ['total', 'pending', 'confirmed', 'completed', 'cancelled'].forEach(function (key) {
+      byId('stat-' + key).textContent = String(counts[key] || 0);
+    });
   }
 
   function resetDashboardNumbers() {
@@ -250,10 +315,9 @@
     var select = byId('doctor-filter');
     var currentValue = state.filters.doctor;
     var doctors = {};
-    for (var i = 0; i < state.appointments.length; i++) {
-      var doc = sanitize(state.appointments[i].doctor);
-      if (doc) doctors[doc] = true;
-    }
+    ((state.publicConfig && state.publicConfig.doctors) || []).concat(state.doctors).forEach(function (doc) {
+      if (sanitize(doc)) doctors[sanitize(doc)] = true;
+    });
     var options = ['<option value="">Tous les médecins</option>'];
     Object.keys(doctors).sort().forEach(function (d) {
       options.push('<option value="' + escapeHtml(d) + '"' + (d === currentValue ? ' selected' : '') + '>' + escapeHtml(d) + '</option>');
@@ -292,7 +356,10 @@
       var id = escapeHtml(appointment.id);
 
       return '<tr data-appointment-id="' + id + '">' +
-        '<td><strong>' + id + '</strong><br><span class="admin-muted">' + escapeHtml(appointment.service) + '</span><br><span class="admin-muted">' + escapeHtml(appointment.doctor) + '</span></td>' +
+        '<td><strong>' + id + '</strong><br><span class="admin-muted">' + escapeHtml(appointment.service) + '</span>' +
+        '<div class="form-group mt-2 mb-0"><label class="admin-muted mb-1">Médecin' + (isUnassignedDoctor(appointment.doctor) ? ' <span class="badge badge-warning">À attribuer</span>' : '') + '</label>' +
+        '<select class="form-control form-control-sm" data-field="doctor">' + doctorOptions(appointment.doctor) + '</select></div>' +
+        (appointment.source === 'accueil' ? '<div class="admin-muted mt-1">Saisi par l\'accueil</div>' : '') + '</td>' +
         '<td><strong>' + escapeHtml(appointment.patientName) + '</strong><br>' +
         '<a href="tel:' + escapeHtml(appointment.patientPhone) + '">' + escapeHtml(appointment.patientPhone) + '</a><br>' +
         (appointment.patientEmail
@@ -318,7 +385,9 @@
         '<button class="btn btn-sm btn-main btn-round-full mb-2" type="button" data-save-id="' + id + '">Enregistrer</button><br>' +
         '<a class="btn btn-sm btn-outline-secondary mt-1" href="tel:' + escapeHtml(appointment.patientPhone) + '">Appeler</a> ' +
         (whatsappLink
-          ? '<a class="btn btn-sm btn-outline-success mt-1" target="_blank" rel="noopener" href="' + escapeHtml(whatsappLink) + '">WhatsApp</a>'
+          ? '<label class="admin-muted d-block mt-2 mb-1">Message WhatsApp</label>' +
+            '<select class="form-control form-control-sm" data-wa-kind>' + whatsAppKindOptions(appointment) + '</select>' +
+            '<a class="btn btn-sm btn-outline-success mt-1" data-wa-link target="_blank" rel="noopener" href="' + escapeHtml(whatsappLink) + '">WhatsApp</a>'
           : '<button class="btn btn-sm btn-outline-success mt-1" type="button" disabled>WhatsApp</button>') + ' ' +
         (mailLink
           ? '<a class="btn btn-sm btn-outline-primary mt-1" href="' + escapeHtml(mailLink) + '">Email</a>'
@@ -332,6 +401,37 @@
     renderPagination();
   }
 
+  // Médecins, services, horaires et coordonnées de la clinique.
+  async function loadPublicConfig() {
+    var result = await requestJson('/api/config', { method: 'GET', headers: { Accept: 'application/json' } });
+    state.publicConfig = (result && result.config) || {};
+    return state.publicConfig;
+  }
+
+  function handleSessionError(error) {
+    if (error.status !== 401) return false;
+    setAuthState(false);
+    resetDashboardNumbers();
+    showAuthFeedback('danger', 'Session expirée. Reconnectez-vous.');
+    return true;
+  }
+
+  // Enregistre une modification et retient si le créneau a changé (message "déplacement").
+  async function updateAppointment(appointment, payload) {
+    var result = await requestJson(API_APPOINTMENTS + '/' + encodeURIComponent(appointment.id), {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(payload)
+    });
+    if (payload.date !== appointment.date || payload.time !== appointment.time) state.moved[appointment.id] = true;
+    return result.appointment;
+  }
+
+  function rowIsDirty(row, appointment) {
+    return ['doctor', 'date', 'time', 'status', 'adminNote'].some(function (field) {
+      return sanitize(row.querySelector('[data-field="' + field + '"]').value) !== sanitize(appointment[field]);
+    });
+  }
+
   async function loadAppointments() {
     if (!state.authenticated) return;
     clearFeedback();
@@ -343,11 +443,14 @@
     params.set('limit', String(state.limit));
 
     try {
+      if (!state.publicConfig) await loadPublicConfig();
       var result = await requestJson(API_APPOINTMENTS + '?' + params.toString(), { method: 'GET', headers: { Accept: 'application/json' } });
       state.appointments = Array.isArray(result.appointments) ? result.appointments : [];
       state.total = Number(result.total || state.appointments.length);
       state.page = Number(result.page || 1);
       state.pages = Number(result.pages || 1);
+      state.counts = result.counts || null;
+      state.doctors = Array.isArray(result.doctors) ? result.doctors : [];
       updateStats();
       updateDoctorFilter();
       renderTable();
@@ -364,16 +467,15 @@
     if (!row) return;
     clearFeedback();
     var payload = {
+      doctor: sanitize(row.querySelector('[data-field="doctor"]').value),
       status: sanitize(row.querySelector('[data-field="status"]').value),
       date: sanitize(row.querySelector('[data-field="date"]').value),
       time: sanitize(row.querySelector('[data-field="time"]').value),
       adminNote: sanitize(row.querySelector('[data-field="adminNote"]').value)
     };
     try {
-      await requestJson(API_APPOINTMENTS + '/' + encodeURIComponent(appointmentId), {
-        method: 'PATCH', headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify(payload)
-      });
+      var current = state.appointments.find(function (a) { return a.id === appointmentId; });
+      await updateAppointment(current, payload);
       await loadAppointments();
       showFeedback('success', 'Rendez-vous ' + appointmentId + ' mis à jour.');
     } catch (error) {
@@ -571,6 +673,8 @@
         body: JSON.stringify(payload)
       });
       if (result && result.config) populateSettingsForm(result.config);
+      await loadPublicConfig();
+      await loadAppointments();
       showPanelFeedback('settings', 'success', 'Paramètres enregistrés avec succès. Les changements sont effectifs immédiatement.');
     } catch (error) {
       showPanelFeedback('settings', 'error', error.message || 'La sauvegarde a échoué.');
@@ -673,6 +777,11 @@
 
   // ── Event binding ─────────────────────────────────────────────────────────────
 
+  function findRowAppointment(row) {
+    var id = row.getAttribute('data-appointment-id');
+    return state.appointments.find(function (a) { return a.id === id; });
+  }
+
   function attachEvents() {
     // Login
     byId('admin-login-form').addEventListener('submit', function (event) {
@@ -701,7 +810,23 @@
       var btn = event.target.closest('[data-save-id]');
       if (btn) { saveAppointment(btn.getAttribute('data-save-id')); return; }
       btn = event.target.closest('[data-delete-id]');
-      if (btn) deleteAppointment(btn.getAttribute('data-delete-id'));
+      if (btn) { deleteAppointment(btn.getAttribute('data-delete-id')); return; }
+
+      // Le message reprend le dossier enregistré: on évite d'envoyer un ancien créneau.
+      var link = event.target.closest('[data-wa-link]');
+      if (link) {
+        var row = link.closest('[data-appointment-id]');
+        var appointment = findRowAppointment(row);
+        if (appointment && rowIsDirty(row, appointment)) {
+          event.preventDefault();
+          showFeedback('error', 'Enregistrez d\'abord vos modifications, puis envoyez le message WhatsApp.');
+        }
+      }
+    });
+    byId('appointments-table-body').addEventListener('change', function (event) {
+      if (!event.target.matches('[data-wa-kind]')) return;
+      var row = event.target.closest('[data-appointment-id]');
+      row.querySelector('[data-wa-link]').href = buildPatientWhatsAppLink(findRowAppointment(row), event.target.value);
     });
 
     // Settings tab — load on first open
@@ -726,6 +851,26 @@
     byId('load-stats-btn').addEventListener('click', loadStats);
     byId('load-logs-btn').addEventListener('click', loadLogs);
   }
+
+  // Fonctions partagées avec l'agenda (js/admin-agenda.js).
+  window.ClinicAdmin = {
+    state: state,
+    byId: byId,
+    sanitize: sanitize,
+    escapeHtml: escapeHtml,
+    requestJson: requestJson,
+    statusLabel: statusLabel,
+    formatPlainDateTime: formatPlainDateTime,
+    isUnassignedDoctor: isUnassignedDoctor,
+    doctorOptions: doctorOptions,
+    whatsAppKindOptions: whatsAppKindOptions,
+    buildPatientWhatsAppLink: buildPatientWhatsAppLink,
+    loadPublicConfig: loadPublicConfig,
+    loadAppointments: loadAppointments,
+    updateAppointment: updateAppointment,
+    handleSessionError: handleSessionError,
+    showFeedback: showFeedback
+  };
 
   // ── Init ─────────────────────────────────────────────────────────────────────
 

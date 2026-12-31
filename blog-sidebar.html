@@ -175,10 +175,6 @@
 
 								<div class="blog-item-content">
 									<div class="blog-item-meta mb-3 mt-4">
-										<span class="text-muted text-capitalize mr-3"><i
-												class="icofont-comment mr-2"></i>5 commentaires</span>
-										<span class="text-black text-capitalize mr-3"><i
-												class="icofont-calendar mr-1"></i> 28 janvier</span>
 									</div>
 
 									<h2 class="mt-3 mb-3"><a href="blog-single.html">Pourquoi privilégier la qualité des
@@ -202,10 +198,6 @@
 
 								<div class="blog-item-content">
 									<div class="blog-item-meta mb-3 mt-4">
-										<span class="text-muted text-capitalize mr-3"><i
-												class="icofont-comment mr-2"></i>5 commentaires</span>
-										<span class="text-black text-capitalize mr-3"><i
-												class="icofont-calendar mr-1"></i> 28 janvier</span>
 									</div>
 
 									<h2 class="mt-3 mb-3"><a href="blog-single.html">Des analyses biomédicales
@@ -230,10 +222,6 @@
 
 								<div class="blog-item-content">
 									<div class="blog-item-meta mb-3 mt-4">
-										<span class="text-muted text-capitalize mr-3"><i
-												class="icofont-comment mr-2"></i>5 commentaires</span>
-										<span class="text-black text-capitalize mr-3"><i
-												class="icofont-calendar mr-1"></i> 28 janvier</span>
 									</div>
 									<h2 class="mt-3 mb-3"><a href="blog-single.html">Des conseils médicaux personnalisés
 											pour chaque patient</a></h2>
@@ -275,17 +263,14 @@
 							<h5>Articles populaires</h5>
 
 							<div class="py-2">
-								<span class="text-sm text-muted">03 Mar 2018</span>
 								<h6 class="my-2"><a href="#">Prévention: les bons réflexes au quotidien</a></h6>
 							</div>
 
 							<div class="py-2">
-								<span class="text-sm text-muted">03 Mar 2018</span>
 								<h6 class="my-2"><a href="#">Suivi de grossesse: étapes essentielles</a></h6>
 							</div>
 
 							<div class="py-2">
-								<span class="text-sm text-muted">03 Mar 2018</span>
 								<h6 class="my-2"><a href="#">Quand consulter en urgence ?</a></h6>
 							</div>
 						</div>
@@ -338,16 +323,32 @@
 
 							<ul class="list-unstyled">
 								<li class="d-flex justify-content-between align-items-center">
-									<span>Lundi - Vendredi</span>
-									<span>9:00 - 17:00</span>
+									<span>Lundi</span>
+									<span>{{CLINIC_HOURS_LUNDI}}</span>
+								</li>
+								<li class="d-flex justify-content-between align-items-center">
+									<span>Mardi</span>
+									<span>{{CLINIC_HOURS_MARDI}}</span>
+								</li>
+								<li class="d-flex justify-content-between align-items-center">
+									<span>Mercredi</span>
+									<span>{{CLINIC_HOURS_MERCREDI}}</span>
+								</li>
+								<li class="d-flex justify-content-between align-items-center">
+									<span>Jeudi</span>
+									<span>{{CLINIC_HOURS_JEUDI}}</span>
+								</li>
+								<li class="d-flex justify-content-between align-items-center">
+									<span>Vendredi</span>
+									<span>{{CLINIC_HOURS_VENDREDI}}</span>
 								</li>
 								<li class="d-flex justify-content-between align-items-center">
 									<span>Samedi</span>
-									<span>9:00 - 16:00</span>
+									<span>{{CLINIC_HOURS_SAMEDI}}</span>
 								</li>
 								<li class="d-flex justify-content-between align-items-center">
 									<span>Dimanche</span>
-									<span>Fermé</span>
+									<span>{{CLINIC_HOURS_DIMANCHE}}</span>
 								</li>
 							</ul>
 
